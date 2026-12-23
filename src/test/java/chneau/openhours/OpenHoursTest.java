@@ -296,6 +296,26 @@ public class OpenHoursTest {
     }
 
     @Test
+    public void testDateRolloverAcrossMonthLeapAndYear() {
+        var oh = OpenHours.parse("23:00-24:00");
+        // Non-leap February -> March
+        assertEquals(LocalDateTime.of(2027, 3, 1, 0, 0),
+                oh.nextDate(LocalDateTime.of(2027, 2, 28, 23, 30)).nextDate());
+        // Leap February -> February 29
+        assertEquals(LocalDateTime.of(2028, 2, 29, 0, 0),
+                oh.nextDate(LocalDateTime.of(2028, 2, 28, 23, 30)).nextDate());
+        // Leap day -> March
+        assertEquals(LocalDateTime.of(2028, 3, 1, 0, 0),
+                oh.nextDate(LocalDateTime.of(2028, 2, 29, 23, 30)).nextDate());
+        // Year boundary
+        assertEquals(LocalDateTime.of(2027, 1, 1, 0, 0),
+                oh.nextDate(LocalDateTime.of(2026, 12, 31, 23, 30)).nextDate());
+        // when() for a duration that must wait through the month boundary
+        assertEquals(LocalDateTime.of(2027, 3, 1, 23, 0),
+                oh.when(LocalDateTime.of(2027, 2, 28, 23, 30), Duration.ofMinutes(60)));
+    }
+
+    @Test
     public void testConcurrentEvaluations() throws Exception {
         var oh = OpenHours.parse("Mo-Fr 08:00-12:00, 13:00-17:00; Sa 08:00-12:00");
         final int threads = 8;
