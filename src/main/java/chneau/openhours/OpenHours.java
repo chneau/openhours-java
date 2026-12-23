@@ -12,7 +12,9 @@ import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.Objects;
@@ -42,25 +44,20 @@ public final class OpenHours implements Whenable {
     private static final OpenHours EMPTY = new OpenHours("", new TimeWindow[0], new long[BITMASK_WORDS]);
     private static final OpenHours ALWAYS_OPEN = createAlwaysOpen();
 
-    private static final ThreadLocal<Entry> FAST_CACHE = ThreadLocal.withInitial(() -> new Entry("", EMPTY));
+    /**
+     * Single-entry last-parse cache. {@code Entry} is immutable and published through
+     * a volatile field, so any thread reading it sees a consistent key/value pair; a
+     * stale or mismatching key simply falls through to the intern pool. Avoiding
+     * {@link ThreadLocal} lookup cuts a few nanoseconds from every cached parse.
+     */
+    private static volatile Entry LAST_ENTRY = new Entry("", EMPTY);
 
-    private static void fastCacheSet(String trimmed, OpenHours val) {
-        // Mutate the calling thread's existing slot instead of publishing a fresh
-        // {@code Entry}: the slot is thread-confined, so this saves one allocation on
-        // every intern-cache fill (the common case when alternating many distinct
-        // expressions) while a hit observes exactly the same key/value pair.
-        Entry e = FAST_CACHE.get();
-        e.key = trimmed;
-        e.val = val;
-        e.keyChars = null;
-    }
-
-    /** Thread-local one-entry parse cache (the {@code Entry} is never shared across threads). */
+    /** Immutable parse-cache entry (the lazily built {@code keyChars} is idempotent). */
     private static final class Entry {
-        String key;
-        OpenHours val;
+        final String key;
+        final OpenHours val;
         /** Lazily materialized so the plain parse path never pays for it. */
-        private char[] keyChars;
+        volatile char[] keyChars;
 
         Entry(String key, OpenHours val) {
             this.key = key;
@@ -85,6 +82,14 @@ public final class OpenHours implements Whenable {
     private final String raw;
     private final TimeWindow[] windows;
     private final long[] bitmask;
+    private final boolean alwaysOpen;
+    /**
+     * Shortest and longest effective opening run (in minutes, cyclic) among the
+     * schedule's windows. Used by duration queries to answer in O(1) when every
+     * window is long enough, or reject the query outright when none is.
+     */
+    private final int minWindowMinutes;
+    private final int maxWindowMinutes;
 
     /** Bit 15 of a table entry: the schedule is open at that minute. */
     private static final int TBL_OPEN = 0x8000;
@@ -115,6 +120,27 @@ public final class OpenHours implements Whenable {
         this.raw = raw;
         this.windows = windows;
         this.bitmask = bitmask;
+        int n = windows.length;
+        this.alwaysOpen = n == 1
+                && windows[0].start == 0
+                && windows[0].end == MINUTES_PER_WEEK;
+        int minLen = Integer.MAX_VALUE;
+        int maxLen = 0;
+        if (n > 0) {
+            boolean mergeLast = n > 1
+                    && windows[n - 1].end == MINUTES_PER_WEEK
+                    && windows[0].start == 0;
+            for (int i = 0; i < n; i++) {
+                int end = (i == n - 1 && mergeLast)
+                        ? MINUTES_PER_WEEK + windows[0].end
+                        : windows[i].end;
+                int len = end - windows[i].start;
+                if (len < minLen) minLen = len;
+                if (len > maxLen) maxLen = len;
+            }
+        }
+        this.minWindowMinutes = minLen == Integer.MAX_VALUE ? 0 : minLen;
+        this.maxWindowMinutes = maxLen;
     }
 
     public static OpenHours parse(String expression) {
@@ -129,21 +155,23 @@ public final class OpenHours implements Whenable {
             return ALWAYS_OPEN;
         }
 
-        Entry e = FAST_CACHE.get();
+        Entry e = LAST_ENTRY;
         if (trimmed.equals(e.key)) {
             return e.val;
         }
 
         OpenHours cached = INTERN_POOL.get(trimmed);
         if (cached != null) {
-            fastCacheSet(trimmed, cached);
+            // Do not republish LAST_ENTRY here: an already-interned expression is a
+            // pool hit, and allocating a fresh entry on every alternating pool hit
+            // would regress allocation-heavy parsing workloads.
             return cached;
         }
 
         OpenHours created = parseUncached(trimmed);
         OpenHours prev = INTERN_POOL.putIfAbsent(trimmed, created);
         OpenHours res = (prev != null) ? prev : created;
-        fastCacheSet(trimmed, res);
+        LAST_ENTRY = new Entry(trimmed, res);
         return res;
     }
 
@@ -160,7 +188,7 @@ public final class OpenHours implements Whenable {
     }
 
     public boolean isAlwaysOpen() {
-        return this == ALWAYS_OPEN || (windows.length == 1 && windows[0].start == 0 && windows[0].end == MINUTES_PER_WEEK);
+        return alwaysOpen;
     }
 
     public boolean isEmpty() {
@@ -193,26 +221,53 @@ public final class OpenHours implements Whenable {
 
     public Duration getTimeToOpenForDuration(LocalDateTime from, Duration required) {
         if (windows.length == 0) return null;
-        long reqNanos = required.toNanos();
+        long reqSeconds = required.getSeconds();
+        long reqNanos = nanosOfDuration(required, reqSeconds);
         if (reqNanos <= 0) return Duration.ZERO;
-        long n = nanosToOpenForDuration(from, reqNanos, (int) ((required.toSeconds() + 59) / 60));
-        if (n < 0) return null;
-        return n == 0 ? Duration.ZERO : Duration.ofNanos(n);
+        int minutes = minutesToOpenForDuration(from, reqNanos, (int) ((reqSeconds + 59) / 60));
+        if (minutes < 0) return null;
+        return minutes == 0 ? Duration.ZERO : waitDuration(minutes, from);
+    }
+
+    /** {@code d.toNanos()} with a multiplication-free fast path for ordinary durations. */
+    private static long nanosOfDuration(Duration d, long seconds) {
+        if (seconds >= 0 && seconds < 9_223_372_036L) {
+            return seconds * 1_000_000_000L + d.getNano();
+        }
+        return d.toNanos();
     }
 
     /**
-     * Core of {@link #getTimeToOpenForDuration}: returns the wait in nanoseconds,
-     * {@code 0} if the required duration already fits starting now, or {@code -1}
-     * if it never fits. Kept allocation-free so {@link #when} can add the wait
-     * directly with {@link LocalDateTime#plusNanos(long)}.
+     * Core of {@link #getTimeToOpenForDuration} and {@link #when}: returns the wait in
+     * whole minutes, {@code 0} if the required duration already fits starting now, or
+     * {@code -1} if it never fits. Every non-zero result ends on a minute boundary, so
+     * callers only need to subtract the sub-minute offset of {@code from}.
      */
-    private long nanosToOpenForDuration(LocalDateTime from, long reqNanos, int reqMinutes) {
-        if (windows.length == 0) return -1;
+    private int minutesToOpenForDuration(LocalDateTime from, long reqNanos, int reqMinutes) {
         if (reqNanos <= 0) return 0;
-        if (reqMinutes > MINUTES_PER_WEEK) return -1;
-        if (isAlwaysOpen()) return 0;
+        if (reqMinutes > MINUTES_PER_WEEK || reqMinutes > maxWindowMinutes) return -1;
+        if (alwaysOpen) return 0;
 
         int t = getWeekMinute(from);
+
+        if (reqMinutes <= minWindowMinutes) {
+            // Every opening window is long enough. The per-minute delta table then
+            // answers both the closed case (wait for the next opening) and the open
+            // case (fits until close, or wait for the opening after this close).
+            int[] table = deltaTable();
+            int entry = table[t];
+            int deltaMin = entry & TBL_DELTA;
+            if ((entry & TBL_OPEN) == 0) {
+                return deltaMin;
+            }
+            if ((long) deltaMin * 60_000_000_000L - subNanos(from) >= reqNanos) {
+                return 0;
+            }
+            int closeMinute = t + deltaMin;
+            if (closeMinute >= MINUTES_PER_WEEK) closeMinute -= MINUTES_PER_WEEK;
+            return deltaMin + (table[closeMinute] & TBL_DELTA);
+        }
+
         long subDurNanos = subNanos(from);
         int startIdx = findFirstWindowStartingAtOrAfter(t);
 
@@ -236,7 +291,7 @@ public final class OpenHours implements Whenable {
                 }
             } else {
                 if (effectiveEnd - w.start >= reqMinutes) {
-                    return (long) (w.start - t) * 60_000_000_000L - subDurNanos;
+                    return w.start - t;
                 }
             }
         }
@@ -246,7 +301,7 @@ public final class OpenHours implements Whenable {
             int effectiveEnd = (i == n - 1) ? lastEffectiveEnd : w.end;
 
             if (effectiveEnd - w.start >= reqMinutes) {
-                return (long) ((MINUTES_PER_WEEK - t) + w.start) * 60_000_000_000L - subDurNanos;
+                return (MINUTES_PER_WEEK - t) + w.start;
             }
         }
 
@@ -256,12 +311,31 @@ public final class OpenHours implements Whenable {
     @Override
     public LocalDateTime when(LocalDateTime from, Duration duration) {
         if (windows.length == 0) return null;
-        long reqNanos = duration.toNanos();
-        long n = nanosToOpenForDuration(from, reqNanos,
-                reqNanos <= 0 ? 0 : (int) ((duration.toSeconds() + 59) / 60));
-        if (n < 0) return null;
-        if (n == 0) return from;
-        return from.plusNanos(n);
+        long reqSeconds = duration.getSeconds();
+        long reqNanos = nanosOfDuration(duration, reqSeconds);
+        int minutes = minutesToOpenForDuration(from, reqNanos,
+                reqNanos <= 0 ? 0 : (int) ((reqSeconds + 59) / 60));
+        if (minutes < 0) return null;
+        if (minutes == 0) return from;
+        return plusMinuteAligned(from, minutes);
+    }
+
+    /**
+     * Returns {@code floorMinute(from) + deltaMinutes} without going through
+     * {@link LocalDateTime#plusNanos(long)} (which converts the whole timestamp to
+     * epoch days). Fast-paths same-day results so no {@link LocalDate#plusDays} is paid.
+     */
+    private static LocalDateTime plusMinuteAligned(LocalDateTime from, int deltaMinutes) {
+        int minuteOfDay = from.getHour() * 60 + from.getMinute() + deltaMinutes;
+        if (minuteOfDay < 1440) {
+            int hour = minuteOfDay / 60;
+            return LocalDateTime.of(from.toLocalDate(), LocalTime.of(hour, minuteOfDay - hour * 60));
+        }
+        int dayShift = minuteOfDay / 1440;
+        minuteOfDay -= dayShift * 1440;
+        int hour = minuteOfDay / 60;
+        return LocalDateTime.of(from.toLocalDate().plusDays(dayShift),
+                LocalTime.of(hour, minuteOfDay - hour * 60));
     }
 
     /** Sub-minute part of {@code from} expressed in nanoseconds. */
@@ -274,7 +348,11 @@ public final class OpenHours implements Whenable {
      * .minusNanos(from.getNano())} in a single allocation.
      */
     private static Duration waitDuration(int diffMin, LocalDateTime from) {
-        return Duration.ofNanos(diffMin * 60_000_000_000L - subNanos(from));
+        int nanoPart = from.getNano();
+        long seconds = (long) diffMin * 60 - from.getSecond();
+        return nanoPart == 0
+                ? Duration.ofSeconds(seconds)
+                : Duration.ofSeconds(seconds, -nanoPart);
     }
 
     public LocalDateTime getCurrentShiftEnd(LocalDateTime dt) {
@@ -293,7 +371,7 @@ public final class OpenHours implements Whenable {
             diffMin = (MINUTES_PER_WEEK - t) + windows[0].end;
         }
 
-        return dt.plusNanos((long) diffMin * 60_000_000_000L - subNanos(dt));
+        return plusMinuteAligned(dt, diffMin);
     }
 
     public NextDurResult nextDur(LocalDateTime dt) {
@@ -316,7 +394,7 @@ public final class OpenHours implements Whenable {
         int diffMin = entry & TBL_DELTA;
 
         long nanos = (long) diffMin * 60_000_000_000L - subNanos(dt);
-        return new NextDateResult(open, nanos == 0 ? dt : dt.plusNanos(nanos));
+        return new NextDateResult(open, nanos == 0 ? dt : plusMinuteAligned(dt, diffMin));
     }
 
     /**
@@ -770,7 +848,7 @@ public final class OpenHours implements Whenable {
                 char[] buf = p.getTextCharacters();
                 int off = p.getTextOffset();
                 int len = p.getTextLength();
-                Entry e = FAST_CACHE.get();
+                Entry e = LAST_ENTRY;
                 if (e.matches(buf, off, len)) {
                     return e.val;
                 }
