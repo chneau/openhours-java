@@ -1046,6 +1046,13 @@ public final class OpenHours implements Whenable {
      * replayed so nothing is parsed twice.
      */
     private static OpenHours parseUncachedTrimmed(String expression, boolean publishMask) {
+        long simple = tryParseSimpleRule(expression);
+        if (simple >= 0) {
+            int mask = (int) (simple & 0x7F);
+            int start = (int) ((simple >>> SIMPLE_START_SHIFT) & 0xFFF);
+            int end = (int) ((simple >>> SIMPLE_END_SHIFT) & 0x1FFF);
+            return simpleSingleRule(expression, mask, start, end, publishMask);
+        }
         ParseScratch sc = SCRATCH.get();
         int len = expression.length();
         char[] chars = sc.chars;
@@ -1072,7 +1079,7 @@ public final class OpenHours implements Whenable {
             while (i < len) {
                 char c = chars[i];
                 if (c > 127) return parseUncachedTrimmedSlow(expression, publishMask);
-                if (isRuleWhitespace(c)) {
+                if (c <= ' ' && ((WS_MASK >>> c) & 1L) != 0) {
                     i++;
                     continue;
                 }
@@ -1085,21 +1092,22 @@ public final class OpenHours implements Whenable {
                     c = chars[i];
                     if (c > 127) return parseUncachedTrimmedSlow(expression, publishMask);
                     if (c == ';') break;
-                    if (c <= ' ' && isRuleWhitespace(c)) break;
+                    if (c <= ' ' && ((WS_MASK >>> c) & 1L) != 0) break;
                     if (!ruleOff) {
-                        if (c == 'o' || c == 'O') {
+                        int lc = c | 0x20;
+                        if (lc == 'o') {
                             if (i + 2 < len
-                                    && isLetter(chars[i + 1], 'f', 'F')
-                                    && isLetter(chars[i + 2], 'f', 'F')) {
+                                    && (chars[i + 1] | 0x20) == 'f'
+                                    && (chars[i + 2] | 0x20) == 'f') {
                                 ruleOff = true;
                             }
-                        } else if (c == 'c' || c == 'C') {
+                        } else if (lc == 'c') {
                             if (i + 5 < len
-                                    && isLetter(chars[i + 1], 'l', 'L')
-                                    && isLetter(chars[i + 2], 'o', 'O')
-                                    && isLetter(chars[i + 3], 's', 'S')
-                                    && isLetter(chars[i + 4], 'e', 'E')
-                                    && isLetter(chars[i + 5], 'd', 'D')) {
+                                    && (chars[i + 1] | 0x20) == 'l'
+                                    && (chars[i + 2] | 0x20) == 'o'
+                                    && (chars[i + 3] | 0x20) == 's'
+                                    && (chars[i + 4] | 0x20) == 'e'
+                                    && (chars[i + 5] | 0x20) == 'd') {
                                 ruleOff = true;
                             }
                         }
@@ -1173,6 +1181,227 @@ public final class OpenHours implements Whenable {
         }
         short[] windows = buildWindows(sc);
         return new OpenHours(expression, windows, publishMask ? buildEagerBitmask(windows) : null);
+    }
+
+    private static final long SIMPLE_VALID = 1L << 40;
+    private static final int SIMPLE_START_SHIFT = 7;
+    private static final int SIMPLE_END_SHIFT = 19;
+
+    /**
+     * Fast path for the canonical single positive rule with one valid time interval
+     * (or a day-only all-day rule) and an optional weekday selector, for example
+     * {@code "Mo-Fr 08:00-17:00"}. It scans the ASCII string directly without the
+     * thread-local scratch buffer or char-array copy; any expression outside this
+     * strict shape (invalid or unusual tokens, multiple rules, exclusions, commas in
+     * the time, non-ASCII, ...) returns -1 so the general parser preserves its exact
+     * lenient behavior.
+     *
+     * @return a packed descriptor tagged with {@link #SIMPLE_VALID}, or -1 to fall back
+     */
+    private static long tryParseSimpleRule(String s) {
+        int len = s.length();
+        int i = 0;
+        int dayMask = 0;
+        int start = -1;
+        int end = -1;
+        while (i < len) {
+            char c = s.charAt(i);
+            if (c == ' ') {
+                i++;
+                continue;
+            }
+            int ts = i;
+            while (i < len) {
+                char d = s.charAt(i);
+                if (d > 127 || d == ';') return -1;
+                if (d == ' ') break;
+                i++;
+            }
+            int te = i;
+            char c0 = s.charAt(ts);
+            if ((c0 >= '0' && c0 <= '9') || c0 == '+') {
+                if (start >= 0) return -1;
+                int p = parseSimpleTime(s, ts, te);
+                if (p < 0) return -1;
+                start = p >>> 14;
+                end = p & 0x3FFF;
+            } else if ((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')) {
+                int m = parseSimpleDays(s, ts, te);
+                if (m < 0) return -1;
+                dayMask |= m;
+            } else {
+                return -1;
+            }
+        }
+        if (start < 0) {
+            if (dayMask == 0) return -1;
+            start = 0;
+            end = 1440;
+        } else if (dayMask == 0) {
+            dayMask = 0x7F;
+        }
+        return SIMPLE_VALID
+                | dayMask
+                | ((long) start << SIMPLE_START_SHIFT)
+                | ((long) end << SIMPLE_END_SHIFT);
+    }
+
+    /**
+     * Builds the schedule for a single positive rule already validated by
+     * {@link #tryParseSimpleRule}, mirroring the general parser's representation
+     * choice exactly: compact descriptor for one non-wrapping, non-full-day interval;
+     * disjoint short bounds otherwise (empty, full-day merged runs, or overnight).
+     */
+    private static OpenHours simpleSingleRule(String expression, int dayMask, int start, int end,
+                                              boolean publishMask) {
+        int n = end - start;
+        if (n <= 0) {
+            return new OpenHours(expression, EMPTY_BOUNDS, publishMask ? ZERO_MASK : null);
+        }
+        if (end <= 1440 && !(start == 0 && end == 1440)) {
+            int packed = dayMask
+                    | (start << COMPACT_START_SHIFT)
+                    | (end << COMPACT_END_SHIFT);
+            long[] bm = publishMask ? buildCompactBitmask(dayMask, start, end) : null;
+            return new OpenHours(expression, packed, bm);
+        }
+        short[] bounds = (start == 0 && n == 1440)
+                ? fullDayBounds(dayMask)
+                : singleIntervalBounds(dayMask, start, end, n);
+        return new OpenHours(expression, bounds, publishMask ? buildEagerBitmask(bounds) : null);
+    }
+
+    /** Merges consecutive selected weekdays of a full-day rule into disjoint bounds. */
+    private static short[] fullDayBounds(int mask) {
+        if (mask == 0x7F) return ALWAYS_BOUNDS;
+        int runs = 0;
+        for (int d = 0; d < 7; ) {
+            if ((mask & (1 << d)) == 0) {
+                d++;
+                continue;
+            }
+            runs++;
+            while (++d < 7 && (mask & (1 << d)) != 0) {
+                // skip contiguous run
+            }
+        }
+        short[] b = new short[runs * 2];
+        int k = 0;
+        for (int d = 0; d < 7; ) {
+            if ((mask & (1 << d)) == 0) {
+                d++;
+                continue;
+            }
+            int e = d;
+            while (e + 1 < 7 && (mask & (1 << (e + 1))) != 0) e++;
+            b[k++] = (short) (d * 1440);
+            b[k++] = (short) ((e + 1) * 1440);
+            d = e + 1;
+        }
+        return b;
+    }
+
+    /**
+     * Bounds for one positive interval that is either full-day (handled elsewhere) or
+     * spans past midnight / the week boundary. Non-full-day intervals have duration
+     * below 1440 minutes, so ranges from different days never overlap and the only
+     * possible wrap is a Sunday interval ending after Monday 00:00; its leading
+     * {@code [0, end-1440)} piece sorts before every other day's range.
+     */
+    private static short[] singleIntervalBounds(int mask, int start, int end, int n) {
+        boolean sun = (mask & 0x40) != 0;
+        boolean sunWrap = sun && start < 1440 && end > 1440;
+        boolean sunZero = sun && start == 1440;
+        short[] b = new short[(Integer.bitCount(mask) + (sunWrap ? 1 : 0)) * 2];
+        int k = 0;
+        if (sunWrap) {
+            b[k++] = 0;
+            b[k++] = (short) (end - 1440);
+        } else if (sunZero) {
+            b[k++] = 0;
+            b[k++] = (short) n;
+        }
+        int m = mask & 0x3F;
+        while (m != 0) {
+            int d = Integer.numberOfTrailingZeros(m);
+            m &= m - 1;
+            int lo = d * 1440 + start;
+            b[k++] = (short) lo;
+            b[k++] = (short) (lo + n);
+        }
+        if (sun) {
+            if (sunWrap) {
+                b[k++] = (short) (8640 + start);
+                b[k++] = (short) MINUTES_PER_WEEK;
+            } else if (!sunZero) {
+                int lo = 8640 + start;
+                b[k++] = (short) lo;
+                b[k++] = (short) (lo + n);
+            }
+        }
+        return b;
+    }
+
+    /** Parses a strict {@code HH:MM-HH:MM} token into {@code (start << 14) | end}; -1 otherwise. */
+    private static int parseSimpleTime(String s, int ts, int te) {
+        if (te - ts != 11
+                || s.charAt(ts + 2) != ':'
+                || s.charAt(ts + 5) != '-'
+                || s.charAt(ts + 8) != ':') {
+            return -1;
+        }
+        int start = parseHHMMString(s, ts);
+        if (start < 0) return -1;
+        int end = parseHHMMString(s, ts + 6);
+        if (end < 0) return -1;
+        if (end == 0 || end < start) end += 1440;
+        return (start << 14) | end;
+    }
+
+    /** Parses a strict comma-separated list of {@code DD} / {@code DD-DD} weekdays; -1 otherwise. */
+    private static int parseSimpleDays(String s, int ts, int te) {
+        int mask = 0;
+        int p = ts;
+        while (true) {
+            int q = p;
+            while (q < te && s.charAt(q) != ',') q++;
+            int a = p;
+            int b = q;
+            if (b - a == 2) {
+                int d = parseDay2(s.charAt(a), s.charAt(a + 1));
+                if (d < 0) return -1;
+                mask |= 1 << d;
+            } else if (b - a == 5 && s.charAt(a + 2) == '-') {
+                int d1 = parseDay2(s.charAt(a), s.charAt(a + 1));
+                int d2 = parseDay2(s.charAt(a + 3), s.charAt(a + 4));
+                if (d1 < 0 || d2 < 0) return -1;
+                if (d2 < d1) d2 += 7;
+                for (int d = d1; d <= d2; d++) {
+                    mask |= 1 << (d % 7);
+                }
+            } else {
+                return -1;
+            }
+            if (q >= te) break;
+            p = q + 1;
+            if (p >= te) return -1;
+        }
+        return mask;
+    }
+
+    /** String-backed counterpart of {@link #parseHHMM(char[], int)} for the simple fast path. */
+    private static int parseHHMMString(String s, int a) {
+        char h0 = s.charAt(a);
+        char h1 = s.charAt(a + 1);
+        char m0 = s.charAt(a + 3);
+        char m1 = s.charAt(a + 4);
+        if (h0 < '0' || h0 > '9' || h1 < '0' || h1 > '9'
+                || m0 < '0' || m0 > '9' || m1 < '0' || m1 > '9') {
+            return -1;
+        }
+        int h = (h0 - '0') * 10 + (h1 - '0');
+        int m = (m0 - '0') * 10 + (m1 - '0');
+        return h <= 24 && m < 60 ? h * 60 + m : -1;
     }
 
     /**
@@ -1363,9 +1592,14 @@ public final class OpenHours implements Whenable {
         return grown;
     }
 
+    /**
+     * Bits 9..13 (tab, LF, VT, FF, CR) and bit 32 (space) set; only consulted for
+     * {@code c <= ' '}, so a single shift-and-test covers every rule whitespace.
+     */
+    private static final long WS_MASK = (0x1FL << 9) | (1L << ' ');
+
     private static boolean isRuleWhitespace(char c) {
-        if (c > ' ') return false;
-        return c == ' ' || c == '\t' || c == '\n' || c == '\u000B' || c == '\f' || c == '\r';
+        return c <= ' ' && ((WS_MASK >>> c) & 1L) != 0;
     }
 
     private static int trimStart(char[] s, int a, int b) {
@@ -1385,11 +1619,25 @@ public final class OpenHours implements Whenable {
         return -1;
     }
 
-    private static boolean isLetter(char c, char lower, char upper) {
-        return c == lower || c == upper;
-    }
-
     private static int parseDaysToken(char[] s, int start, int end) {
+        int len = end - start;
+        if (len == 2) {
+            int d = parseDay2(s[start], s[start + 1]);
+            return d >= 0 ? 1 << d : 0;
+        }
+        if (len == 5 && s[start + 2] == '-') {
+            int d1 = parseDay2(s[start], s[start + 1]);
+            int d2 = parseDay2(s[start + 3], s[start + 4]);
+            if (d1 >= 0 && d2 >= 0) {
+                if (d2 < d1) d2 += 7;
+                int mask = 0;
+                for (int d = d1; d <= d2; d++) {
+                    mask |= 1 << (d % 7);
+                }
+                return mask;
+            }
+            return 0;
+        }
         int mask = 0;
         int p = start;
         while (true) {
@@ -1424,6 +1672,25 @@ public final class OpenHours implements Whenable {
         return mask;
     }
 
+    /** Two-character ASCII day lookup for bounds already trimmed and length-checked. */
+    private static int parseDay2(char c0, char c1) {
+        int c = c1 | 0x20;
+        switch (c0 | 0x20) {
+            case 'm':
+                return c == 'o' ? 0 : -1;
+            case 't':
+                return c == 'u' ? 1 : c == 'h' ? 3 : -1;
+            case 'w':
+                return c == 'e' ? 2 : -1;
+            case 'f':
+                return c == 'r' ? 4 : -1;
+            case 's':
+                return c == 'a' ? 5 : c == 'u' ? 6 : -1;
+            default:
+                return -1;
+        }
+    }
+
     private static int parseDay(char[] s, int a, int b) {
         a = trimStart(s, a, b);
         b = trimEnd(s, a, b);
@@ -1449,6 +1716,17 @@ public final class OpenHours implements Whenable {
      * total interval count (capped at 16).
      */
     private static int collectTimeToken(char[] s, int ts, int te, ParseScratch sc, int count) {
+        if (te - ts == 11 && s[ts + 2] == ':' && s[ts + 5] == '-' && s[ts + 8] == ':') {
+            int start = parseHHMM(s, ts);
+            int end = parseHHMM(s, ts + 6);
+            if (start >= 0 && end >= 0) {
+                if (count < 16) {
+                    if (end == 0 || end < start) end += 1440;
+                    sc.intervals[count++] = (start << 14) | end;
+                }
+                return count;
+            }
+        }
         int p = ts;
         while (true) {
             int a = trimStart(s, p, te);
@@ -1551,16 +1829,8 @@ public final class OpenHours implements Whenable {
         if (b > a && s[b - 1] <= ' ') b = trimEnd(s, a, b);
         int len = b - a;
         if (len == 5 && s[a + 2] == ':') {
-            char h0 = s[a];
-            char h1 = s[a + 1];
-            char m0 = s[a + 3];
-            char m1 = s[a + 4];
-            if (h0 >= '0' && h0 <= '9' && h1 >= '0' && h1 <= '9'
-                    && m0 >= '0' && m0 <= '9' && m1 >= '0' && m1 <= '9') {
-                int h = (h0 - '0') * 10 + (h1 - '0');
-                int m = (m0 - '0') * 10 + (m1 - '0');
-                return h <= 24 && m < 60 ? h * 60 + m : -1;
-            }
+            int v = parseHHMM(s, a);
+            if (v >= 0) return v;
         } else if (len == 4 && s[a + 1] == ':') {
             char h0 = s[a];
             char m0 = s[a + 2];
@@ -1571,6 +1841,26 @@ public final class OpenHours implements Whenable {
                 return h <= 24 && m < 60 ? h * 60 + m : -1;
             }
         }
+        return parseMinuteOfDaySlow(s, a, b);
+    }
+
+    /** Parses exactly {@code HH:MM} at {@code a}; returns -1 for anything else. */
+    private static int parseHHMM(char[] s, int a) {
+        char h0 = s[a];
+        char h1 = s[a + 1];
+        char m0 = s[a + 3];
+        char m1 = s[a + 4];
+        if (h0 < '0' || h0 > '9' || h1 < '0' || h1 > '9'
+                || m0 < '0' || m0 > '9' || m1 < '0' || m1 > '9') {
+            return -1;
+        }
+        int h = (h0 - '0') * 10 + (h1 - '0');
+        int m = (m0 - '0') * 10 + (m1 - '0');
+        return h <= 24 && m < 60 ? h * 60 + m : -1;
+    }
+
+    /** General {@code H:MM}/{@code HH:MM} parser for layouts the fixed-width paths miss. */
+    private static int parseMinuteOfDaySlow(char[] s, int a, int b) {
         int colon = indexOfChar(s, a, b, ':');
         if (colon < 0) return -1;
         int hStart = trimStart(s, a, colon);
