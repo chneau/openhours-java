@@ -529,21 +529,26 @@ public final class OpenHours implements Whenable {
     public boolean isOpen(LocalDateTime dt) {
         long[] bm = bitmask;
         int weekMinute = getWeekMinute(dt);
-        if (bm == null) {
-            // Lazily-masked parseUncached result: a compact schedule has no window
-            // list, so test it directly; otherwise scan the disjoint ascending windows.
-            int c = meta;
-            if (c < 0) return isOpenWithoutMask(weekMinute, c);
-            short[] b = bounds;
-            for (int i = 0; i < b.length; i += 2) {
-                if (weekMinute < b[i]) return false;
-                if (weekMinute < b[i + 1]) return true;
-            }
-            return false;
-        }
+        if (bm == null) return isOpenUnmasked(weekMinute);
         // No empty / always-open guards: the eager bitmask is all-zero for an
         // empty schedule and all-one for 24/7, so the bit test is already exact.
         return (bm[weekMinute >> 6] & (1L << weekMinute)) != 0;
+    }
+
+    /**
+     * Lazily-masked (uncached parse) point query, kept out of {@link #isOpen} so the
+     * hot eager-bitmask path stays small enough to inline. A compact schedule has no
+     * window list, so test it directly; otherwise scan the disjoint ascending windows.
+     */
+    private boolean isOpenUnmasked(int weekMinute) {
+        int c = meta;
+        if (c < 0) return isOpenWithoutMask(weekMinute, c);
+        short[] b = bounds;
+        for (int i = 0; i < b.length; i += 2) {
+            if (weekMinute < b[i]) return false;
+            if (weekMinute < b[i + 1]) return true;
+        }
+        return false;
     }
 
     /**
@@ -1006,6 +1011,24 @@ public final class OpenHours implements Whenable {
 
     /** Cold path for {@link #dayBaseOf}: derives the weekday and republishes the entry. */
     private static int computeDayBase(LocalDateTime dt, long key) {
+        // Sequential calendar walks (rolling timelines, week-long query cycles) move
+        // to the previous or next day almost every miss. Advancing the cached weekday
+        // base is a couple of arithmetic ops instead of re-deriving the weekday from
+        // the year/month/day (a full epoch-day division chain).
+        long c = DAY_BASE_CACHE;
+        long prevKey = c >> 14;
+        int y = (int) (key >> 10);
+        int m = (int) ((key >> 5) & 0x1F);
+        if (y == (int) (prevKey >> 10) && m == (int) ((prevKey >> 5) & 0x1F)) {
+            int dayDelta = (int) (key & 0x1F) - (int) (prevKey & 0x1F);
+            if (dayDelta == 1 || dayDelta == -1) {
+                int base = (int) (c & 0x3FFFL) + dayDelta * 1440;
+                if (base < 0) base += MINUTES_PER_WEEK;
+                else if (base >= MINUTES_PER_WEEK) base -= MINUTES_PER_WEEK;
+                DAY_BASE_CACHE = (key << 14) | base;
+                return base;
+            }
+        }
         int base = (dt.getDayOfWeek().getValue() - 1) * 1440;
         DAY_BASE_CACHE = (key << 14) | base;
         return base;
