@@ -40,6 +40,31 @@ public final class OpenHours implements Whenable {
     public static final int MINUTES_PER_WEEK = 7 * 24 * 60; // 10,080
     private static final int BITMASK_WORDS = (MINUTES_PER_WEEK + 63) / 64; // 158
     private static final int[] DAYS_IN_MONTH = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    /** {d1, lastDay} -> inclusive cyclic weekday mask, indexed by {@code d1 * 7 + lastDay}. */
+    private static final int[] DAY_RANGE_MASK = createDayRangeMasks();
+
+    private static int[] createDayRangeMasks() {
+        int[] masks = new int[49];
+        for (int d1 = 0; d1 < 7; d1++) {
+            for (int last = 0; last < 7; last++) {
+                int mask = 0;
+                for (int d = d1; ; d++) {
+                    int day = d % 7;
+                    mask |= 1 << day;
+                    if (day == last) break;
+                }
+                masks[d1 * 7 + last] = mask;
+            }
+        }
+        return masks;
+    }
+
+    /** Weekday mask for the inclusive cyclic range {@code d1..d2}, both 0..6. */
+    private static int dayRangeMask(int d1, int d2) {
+        if (d2 < d1) d2 += 7;
+        if (d2 >= 7) d2 -= 7;
+        return DAY_RANGE_MASK[d1 * 7 + d2];
+    }
 
     private static final ConcurrentHashMap<String, OpenHours> INTERN_POOL = new ConcurrentHashMap<>();
     private static final long[] ZERO_MASK = new long[BITMASK_WORDS];
@@ -138,13 +163,13 @@ public final class OpenHours implements Whenable {
      */
     private final long[] bitmask;
     /**
-     * Shortest and longest effective opening run (in seconds, cyclic) among the
-     * schedule's windows. Used by duration queries to answer in O(1) when every
-     * window is long enough, or reject the query outright when none is; keeping
-     * them in seconds avoids a per-query division to round the requirement up.
+     * Shortest effective opening run (in seconds, cyclic) among the schedule's
+     * windows. Used by duration queries to answer in O(1) when every window is
+     * long enough; keeping it in seconds avoids a per-query division to round the
+     * requirement up. Longer requirements fall through to the exact window search,
+     * which already rejects durations no window can satisfy.
      */
     private final int minWindowSeconds;
-    private final int maxWindowSeconds;
     /**
      * A single window spanning the whole week has this length in seconds; no other
      * schedule can have its shortest window that long, so it doubles as the
@@ -237,7 +262,6 @@ public final class OpenHours implements Whenable {
         int lenSeconds = (((compact >>> COMPACT_END_SHIFT) & COMPACT_TIME_MASK)
                 - ((compact >>> COMPACT_START_SHIFT) & COMPACT_TIME_MASK)) * 60;
         this.minWindowSeconds = lenSeconds;
-        this.maxWindowSeconds = lenSeconds;
     }
 
     private OpenHours(String raw, short[] bounds, long[] bitmask) {
@@ -247,13 +271,10 @@ public final class OpenHours implements Whenable {
         this.compact = 0;
         int n = bounds.length >> 1;
         if (n == 1) {
-            int lenSeconds = (bounds[1] - bounds[0]) * 60;
-            this.minWindowSeconds = lenSeconds;
-            this.maxWindowSeconds = lenSeconds;
+            this.minWindowSeconds = (bounds[1] - bounds[0]) * 60;
             return;
         }
         int minLen = Integer.MAX_VALUE;
-        int maxLen = 0;
         if (n > 0) {
             boolean mergeLast = n > 1
                     && bounds[(n - 1) * 2 + 1] == MINUTES_PER_WEEK
@@ -265,11 +286,9 @@ public final class OpenHours implements Whenable {
                         : bounds[i * 2 + 1];
                 int len = end - start;
                 if (len < minLen) minLen = len;
-                if (len > maxLen) maxLen = len;
             }
         }
         this.minWindowSeconds = (minLen == Integer.MAX_VALUE ? 0 : minLen) * 60;
-        this.maxWindowSeconds = maxLen * 60;
     }
 
     public static OpenHours parse(String expression) {
@@ -315,15 +334,33 @@ public final class OpenHours implements Whenable {
 
     /// Parse without consulting or populating the intern cache.
     public static OpenHours parseUncached(String expression) {
-        if (expression == null || expression.isEmpty()) {
+        if (expression == null) {
             return EMPTY;
         }
-        String trimmed = expression.trim();
-        if (trimmed.isEmpty()) {
+        int len = expression.length();
+        if (len == 0) {
             return EMPTY;
         }
-        if (trimmed.length() == 4 && "24/7".equalsIgnoreCase(trimmed)) {
+        String trimmed = expression;
+        if (expression.charAt(0) <= ' ' || expression.charAt(len - 1) <= ' ') {
+            trimmed = expression.trim();
+            if (trimmed.isEmpty()) {
+                return EMPTY;
+            }
+        }
+        int trimmedLen = trimmed.length();
+        if (trimmedLen == 4 && "24/7".equalsIgnoreCase(trimmed)) {
             return ALWAYS_OPEN;
+        }
+        if (trimmedLen == 14 || trimmedLen == 17) {
+            long simple = tryParseFixedSimpleRule(trimmed, trimmedLen);
+            if (simple >= 0) {
+                return simpleSingleRule(trimmed,
+                        (int) (simple & 0x7F),
+                        (int) ((simple >>> SIMPLE_START_SHIFT) & 0xFFF),
+                        (int) ((simple >>> SIMPLE_END_SHIFT) & 0x1FFF),
+                        false);
+            }
         }
         return parseUncachedTrimmed(trimmed, false);
     }
@@ -551,8 +588,8 @@ public final class OpenHours implements Whenable {
         }
         if (reqSeconds == 0 && reqNano == 0) return Duration.ZERO;
         if (min == ALWAYS_OPEN_SECONDS) {
-            return reqSeconds > maxWindowSeconds
-                    || (reqSeconds == maxWindowSeconds && reqNano > 0) ? null : Duration.ZERO;
+            return reqSeconds > ALWAYS_OPEN_SECONDS
+                    || (reqSeconds == ALWAYS_OPEN_SECONDS && reqNano > 0) ? null : Duration.ZERO;
         }
         boolean fitsShortest = reqSeconds < min || (reqSeconds == min && reqNano == 0);
         int t = getWeekMinute(from);
@@ -560,8 +597,9 @@ public final class OpenHours implements Whenable {
             int minutes = fastMinutesToOpen(from, t, reqSeconds, reqNano);
             return minutes == 0 ? Duration.ZERO : waitDuration(minutes, from);
         }
-        if (reqSeconds > maxWindowSeconds
-                || (reqSeconds == maxWindowSeconds && reqNano > 0)) return null;
+        // A compact schedule has identical non-wrapping windows; a requirement
+        // above its shortest (== only) window can never fit.
+        if (compact != 0) return null;
         long reqNanos = reqSeconds * 1_000_000_000L + reqNano;
         int minutes = slowMinutesToOpen(from, t, reqNanos, minutesCeil(reqNanos));
         if (minutes < 0) return null;
@@ -574,7 +612,8 @@ public final class OpenHours implements Whenable {
      * addition cannot overflow.
      */
     private static int minutesCeil(long reqNanos) {
-        return (int) ((reqNanos + 59_999_999_999L) / 60_000_000_000L);
+        long q = reqNanos / 60_000_000_000L;
+        return (int) (reqNanos - q * 60_000_000_000L == 0 ? q : q + 1);
     }
 
     /**
@@ -675,8 +714,7 @@ public final class OpenHours implements Whenable {
             return plusMinuteAligned(from, mod, minutes);
         }
         if (min == ALWAYS_OPEN_SECONDS) return null;
-        if (reqSeconds > maxWindowSeconds
-                || (reqSeconds == maxWindowSeconds && reqNano > 0)) return null;
+        if (compact != 0) return null;
         long reqNanos = reqSeconds * 1_000_000_000L + reqNano;
         return whenSlow(from, reqNanos);
     }
@@ -790,11 +828,15 @@ public final class OpenHours implements Whenable {
      * .minusNanos(from.getNano())} in a single allocation.
      */
     private static Duration waitDuration(int diffMin, LocalDateTime from) {
-        int nanoPart = from.getNano();
-        long seconds = (long) diffMin * 60 - from.getSecond();
-        return nanoPart == 0
+        int second = from.getSecond();
+        int nano = from.getNano();
+        if ((second | nano) == 0) {
+            return Duration.ofSeconds((long) diffMin * 60);
+        }
+        long seconds = (long) diffMin * 60 - second;
+        return nano == 0
                 ? Duration.ofSeconds(seconds)
-                : Duration.ofSeconds(seconds, -nanoPart);
+                : Duration.ofSeconds(seconds, -nano);
     }
 
     public LocalDateTime getCurrentShiftEnd(LocalDateTime dt) {
@@ -1207,6 +1249,12 @@ public final class OpenHours implements Whenable {
      */
     private static long tryParseSimpleRule(String s) {
         int len = s.length();
+        if (len == 14 || len == 17) {
+            long fixed = tryParseFixedSimpleRule(s, len);
+            if (fixed >= 0) {
+                return fixed;
+            }
+        }
         int i = 0;
         int dayMask = 0;
         int start = -1;
@@ -1247,6 +1295,44 @@ public final class OpenHours implements Whenable {
         } else if (dayMask == 0) {
             dayMask = 0x7F;
         }
+        return SIMPLE_VALID
+                | dayMask
+                | ((long) start << SIMPLE_START_SHIFT)
+                | ((long) end << SIMPLE_END_SHIFT);
+    }
+
+    /**
+     * Single-pass fast path for the two canonical fixed-width single-rule shapes,
+     * {@code DD HH:MM-HH:MM} (14 chars) and {@code DD-DD HH:MM-HH:MM} (17 chars).
+     * Each character is read once in the fixed positions and validated before use;
+     * any other shape or invalid character returns -1 so the general scanner keeps
+     * its exact lenient behavior.
+     */
+    private static long tryParseFixedSimpleRule(String s, int len) {
+        int dayMask;
+        int ts;
+        if (len == 14) {
+            if (s.charAt(2) != ' ') return -1;
+            int d = parseDay2(s.charAt(0), s.charAt(1));
+            if (d < 0) return -1;
+            dayMask = 1 << d;
+            ts = 3;
+        } else {
+            if (s.charAt(2) != '-' || s.charAt(5) != ' ') return -1;
+            int d1 = parseDay2(s.charAt(0), s.charAt(1));
+            int d2 = parseDay2(s.charAt(3), s.charAt(4));
+            if (d1 < 0 || d2 < 0) return -1;
+            dayMask = dayRangeMask(d1, d2);
+            ts = 6;
+        }
+        if (s.charAt(ts + 2) != ':' || s.charAt(ts + 5) != '-' || s.charAt(ts + 8) != ':') {
+            return -1;
+        }
+        int start = parseHHMMString(s, ts);
+        if (start < 0) return -1;
+        int end = parseHHMMString(s, ts + 6);
+        if (end < 0) return -1;
+        if (end == 0 || end < start) end += 1440;
         return SIMPLE_VALID
                 | dayMask
                 | ((long) start << SIMPLE_START_SHIFT)
@@ -1382,10 +1468,7 @@ public final class OpenHours implements Whenable {
                 int d1 = parseDay2(s.charAt(a), s.charAt(a + 1));
                 int d2 = parseDay2(s.charAt(a + 3), s.charAt(a + 4));
                 if (d1 < 0 || d2 < 0) return -1;
-                if (d2 < d1) d2 += 7;
-                for (int d = d1; d <= d2; d++) {
-                    mask |= 1 << (d % 7);
-                }
+                mask |= dayRangeMask(d1, d2);
             } else {
                 return -1;
             }
@@ -1636,12 +1719,7 @@ public final class OpenHours implements Whenable {
             int d1 = parseDay2(s[start], s[start + 1]);
             int d2 = parseDay2(s[start + 3], s[start + 4]);
             if (d1 >= 0 && d2 >= 0) {
-                if (d2 < d1) d2 += 7;
-                int mask = 0;
-                for (int d = d1; d <= d2; d++) {
-                    mask |= 1 << (d % 7);
-                }
-                return mask;
+                return dayRangeMask(d1, d2);
             }
             return 0;
         }
@@ -1663,10 +1741,7 @@ public final class OpenHours implements Whenable {
                     int d1 = parseDay(s, a, dash);
                     int d2 = parseDay(s, dash + 1, b);
                     if (d1 >= 0 && d2 >= 0) {
-                        if (d2 < d1) d2 += 7;
-                        for (int d = d1; d <= d2; d++) {
-                            mask |= 1 << (d % 7);
-                        }
+                        mask |= dayRangeMask(d1, d2);
                     }
                 } else {
                     int d = parseDay(s, a, b);
@@ -2151,10 +2226,10 @@ public final class OpenHours implements Whenable {
                 int d1 = parseDayFast(p.substring(0, dashIdx));
                 int d2 = parseDayFast(p.substring(dashIdx + 1));
                 if (d1 >= 0 && d2 >= 0) {
-                    if (d2 < d1) d2 += 7;
-                    for (int d = d1; d <= d2; d++) {
-                        int actual = d % 7;
-                        if (!containsDay(days, numDays, actual) && numDays < 7) {
+                    int mask = dayRangeMask(d1, d2);
+                    for (int actual = 0; actual < 7; actual++) {
+                        if (((mask >>> actual) & 1) != 0
+                                && !containsDay(days, numDays, actual) && numDays < 7) {
                             days[numDays++] = actual;
                         }
                     }
