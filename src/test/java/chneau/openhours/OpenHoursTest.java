@@ -202,6 +202,35 @@ public class OpenHoursTest {
     }
 
     @Test
+    public void testDecodeJsonFastPath() throws Exception {
+        var mapper = new ObjectMapper();
+        String[] payloads = {
+                "\"Mo-Fr 08:00-17:00\"",
+                "  \"Mo 08:00-17:00\" \n",
+                "\"Mo 08:00-12:00\\\" \"",
+                "\"Mo\\u002dFr 08:00-17:00\"",
+                "\"\\u004do-Fr 08:00-17:00\"",
+                "\"a\\nb\"",
+                "\"\""
+        };
+        for (String payload : payloads) {
+            var direct = OpenHours.decodeJson(payload);
+            var jackson = mapper.readValue(payload, OpenHours.class);
+            assertEquals(jackson.getRaw(), direct.getRaw(), payload);
+        }
+        var decoded = OpenHours.decodeJson(payloads[0]);
+        assertSame(decoded, OpenHours.decodeJson(payloads[0]));
+        assertSame(OpenHours.parse("Mo-Fr 08:00-17:00"), decoded);
+        assertNull(OpenHours.decodeJson("null"));
+        assertNull(OpenHours.decodeJson(null));
+        assertThrows(IllegalArgumentException.class, () -> OpenHours.decodeJson("\"unterminated"));
+        assertThrows(IllegalArgumentException.class, () -> OpenHours.decodeJson("123"));
+        assertThrows(IllegalArgumentException.class, () -> OpenHours.decodeJson("\"a\" b"));
+        assertThrows(IllegalArgumentException.class, () -> OpenHours.decodeJson("\"a\\q\""));
+        assertThrows(IllegalArgumentException.class, () -> OpenHours.decodeJson("\"a\\u12\""));
+    }
+
+    @Test
     public void testConsecutiveAllDay24h() {
         var oh = OpenHours.parse("00:00-24:00");
         assertTrue(oh.isOpen(MONDAY_MIDNIGHT));

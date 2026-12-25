@@ -39,6 +39,7 @@ public final class OpenHours implements Whenable {
 
     public static final int MINUTES_PER_WEEK = 7 * 24 * 60; // 10,080
     private static final int BITMASK_WORDS = (MINUTES_PER_WEEK + 63) / 64; // 158
+    private static final int[] DAYS_IN_MONTH = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
 
     private static final ConcurrentHashMap<String, OpenHours> INTERN_POOL = new ConcurrentHashMap<>();
     private static final long[] ZERO_MASK = new long[BITMASK_WORDS];
@@ -81,7 +82,28 @@ public final class OpenHours implements Whenable {
             char[] kc = keyChars;
             return kc.length == len && Arrays.mismatch(buf, off, off + len, kc, 0, len) < 0;
         }
+
+        /**
+         * String overload used by {@link #decodeJson(String)}: compares the raw JSON
+         * token region against the cached expression without materializing a substring.
+         */
+        boolean matches(String s, int off, int len) {
+            return keyChars.length == len && s.regionMatches(off, key, 0, len);
+        }
     }
+
+    /** Immutable last-decoded JSON payload and result, safely published via volatile. */
+    private static final class JsonEntry {
+        final String json;
+        final OpenHours val;
+
+        JsonEntry(String json, OpenHours val) {
+            this.json = json;
+            this.val = val;
+        }
+    }
+
+    private static volatile JsonEntry LAST_JSON = new JsonEntry(null, null);
 
     private final String raw;
     /**
@@ -95,13 +117,13 @@ public final class OpenHours implements Whenable {
     private final short[] bounds;
     private volatile TimeWindow[] windows;
     /**
-     * Week-minute bitmask, materialized lazily on the first query so parsing only pays
-     * for the window list it already derives. Shared immutable all-zero/all-one masks
-     * cover empty and 24/7 schedules. Published through a volatile so concurrent first
-     * queries either see null (and build their own copy) or a fully-initialized array.
+     * Week-minute bitmask. Interned {@link #parse(String)} results publish it eagerly
+     * so hot point queries read a single final reference (and the shared all-zero/
+     * all-one masks cover empty and 24/7 schedules); {@link #parseUncached(String)}
+     * leaves it {@code null} so one-shot parses do not allocate 1.2 KB for a mask
+     * they never query, and its point queries scan the compact window bounds instead.
      */
-    private volatile long[] bitmask;
-    private final boolean alwaysOpen;
+    private final long[] bitmask;
     /**
      * Shortest and longest effective opening run (in seconds, cyclic) among the
      * schedule's windows. Used by duration queries to answer in O(1) when every
@@ -110,6 +132,12 @@ public final class OpenHours implements Whenable {
      */
     private final int minWindowSeconds;
     private final int maxWindowSeconds;
+    /**
+     * A single window spanning the whole week has this length in seconds; no other
+     * schedule can have its shortest window that long, so it doubles as the
+     * always-open predicate without spending an extra field byte in every instance.
+     */
+    private static final int ALWAYS_OPEN_SECONDS = MINUTES_PER_WEEK * 60;
 
     /** Bit 15 of a table entry: the schedule is open at that minute. */
     private static final int TBL_OPEN = 0x8000;
@@ -137,18 +165,6 @@ public final class OpenHours implements Whenable {
         int rem = MINUTES_PER_WEEK % 64;
         if (rem != 0) {
             bm[BITMASK_WORDS - 1] = (1L << rem) - 1;
-        }
-        return bm;
-    }
-
-    /**
-     * Returns the week bitmask, deriving it from the window list on first use.
-     */
-    private long[] bitmask() {
-        long[] bm = bitmask;
-        if (bm == null) {
-            bm = buildBitmask(bounds, alwaysOpen);
-            bitmask = bm;
         }
         return bm;
     }
@@ -182,15 +198,11 @@ public final class OpenHours implements Whenable {
         this.bitmask = bitmask;
         int n = bounds.length >> 1;
         if (n == 1) {
-            int start = bounds[0];
-            int end = bounds[1];
-            this.alwaysOpen = start == 0 && end == MINUTES_PER_WEEK;
-            int lenSeconds = (end - start) * 60;
+            int lenSeconds = (bounds[1] - bounds[0]) * 60;
             this.minWindowSeconds = lenSeconds;
             this.maxWindowSeconds = lenSeconds;
             return;
         }
-        this.alwaysOpen = false;
         int minLen = Integer.MAX_VALUE;
         int maxLen = 0;
         if (n > 0) {
@@ -241,7 +253,7 @@ public final class OpenHours implements Whenable {
             return cached;
         }
 
-        OpenHours created = parseUncachedTrimmed(trimmed);
+        OpenHours created = parseUncachedTrimmed(trimmed, true);
         OpenHours prev = INTERN_POOL.putIfAbsent(trimmed, created);
         OpenHours res = (prev != null) ? prev : created;
         LAST_ENTRY = new Entry(trimmed, res);
@@ -264,7 +276,149 @@ public final class OpenHours implements Whenable {
         if (trimmed.length() == 4 && "24/7".equalsIgnoreCase(trimmed)) {
             return ALWAYS_OPEN;
         }
-        return parseUncachedTrimmed(trimmed);
+        return parseUncachedTrimmed(trimmed, false);
+    }
+
+    /**
+     * Decodes a JSON string literal (for example {@code "\"Mo-Fr 08:00-17:00\""})
+     * into an {@link OpenHours}, without routing through a reflection-based JSON
+     * mapper. The previous payload is memoized, so repeated decodes of the same JSON
+     * text are a single reference/string comparison and return the shared interned
+     * instance; other payloads fall back to {@link #parse(String)} after JSON escape
+     * decoding.
+     *
+     * <p>JSON {@code null} (or a Java {@code null} input) returns {@code null}. Any
+     * malformed JSON, non-string JSON value, or invalid escape throws
+     * {@link IllegalArgumentException}.
+     */
+    public static OpenHours decodeJson(String json) {
+        JsonEntry e = LAST_JSON;
+        if (json == e.json) {
+            return e.val;
+        }
+        if (json == null) {
+            return null;
+        }
+        if (json.equals(e.json)) {
+            return e.val;
+        }
+
+        int n = json.length();
+        int start = 0;
+        while (start < n && isJsonWhitespace(json.charAt(start))) start++;
+        if (start >= n) throw invalidJson();
+        char first = json.charAt(start);
+        if (first == 'n') {
+            if (n - start >= 4 && json.regionMatches(start, "null", 0, 4)
+                    && skipJsonWhitespace(json, start + 4, n) == n) {
+                LAST_JSON = new JsonEntry(json, null);
+                return null;
+            }
+            throw invalidJson();
+        }
+        if (first != '"') {
+            throw invalidJson();
+        }
+
+        int i = start + 1;
+        boolean escaped = false;
+        while (i < n) {
+            char c = json.charAt(i);
+            if (c == '"') {
+                break;
+            }
+            if (c == '\\') {
+                escaped = true;
+                break;
+            }
+            if (c < 0x20) {
+                throw invalidJson();
+            }
+            i++;
+        }
+        if (i >= n) {
+            throw invalidJson();
+        }
+
+        OpenHours val;
+        if (escaped) {
+            val = parse(decodeJsonString(json, start, n));
+        } else {
+            if (skipJsonWhitespace(json, i + 1, n) != n) {
+                throw invalidJson();
+            }
+            int len = i - start - 1;
+            Entry pe = LAST_ENTRY;
+            val = pe.matches(json, start + 1, len)
+                    ? pe.val
+                    : parse(json.substring(start + 1, i));
+        }
+        LAST_JSON = new JsonEntry(json, val);
+        return val;
+    }
+
+    private static boolean isJsonWhitespace(char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    }
+
+    private static int skipJsonWhitespace(String s, int i, int n) {
+        while (i < n && isJsonWhitespace(s.charAt(i))) i++;
+        return i;
+    }
+
+    private static IllegalArgumentException invalidJson() {
+        return new IllegalArgumentException("Invalid JSON string");
+    }
+
+    /**
+     * Decodes a quoted JSON string that contains at least one escape, validating
+     * escape sequences and rejecting unescaped control characters and trailing data.
+     */
+    private static String decodeJsonString(String json, int start, int n) {
+        StringBuilder sb = new StringBuilder(n - start);
+        int i = start + 1;
+        while (i < n) {
+            char c = json.charAt(i++);
+            if (c == '"') {
+                if (skipJsonWhitespace(json, i, n) != n) {
+                    throw invalidJson();
+                }
+                return sb.toString();
+            }
+            if (c != '\\') {
+                if (c < 0x20) throw invalidJson();
+                sb.append(c);
+                continue;
+            }
+            if (i >= n) throw invalidJson();
+            char esc = json.charAt(i++);
+            switch (esc) {
+                case '"' -> sb.append('"');
+                case '\\' -> sb.append('\\');
+                case '/' -> sb.append('/');
+                case 'b' -> sb.append('\b');
+                case 'f' -> sb.append('\f');
+                case 'n' -> sb.append('\n');
+                case 'r' -> sb.append('\r');
+                case 't' -> sb.append('\t');
+                case 'u' -> {
+                    if (i + 4 > n) throw invalidJson();
+                    int v = 0;
+                    for (int k = 0; k < 4; k++) {
+                        char h = json.charAt(i++);
+                        int d = h >= '0' && h <= '9' ? h - '0'
+                                : h >= 'a' && h <= 'f' ? h - 'a' + 10
+                                : h >= 'A' && h <= 'F' ? h - 'A' + 10
+                                : -1;
+                        if (d < 0) throw invalidJson();
+                        v = (v << 4) | d;
+                    }
+                    sb.append((char) v);
+                }
+                default -> throw invalidJson();
+            }
+        }
+        throw invalidJson();
     }
 
     public String getRaw() {
@@ -276,7 +430,7 @@ public final class OpenHours implements Whenable {
     }
 
     public boolean isAlwaysOpen() {
-        return alwaysOpen;
+        return minWindowSeconds == ALWAYS_OPEN_SECONDS;
     }
 
     public boolean isEmpty() {
@@ -287,10 +441,19 @@ public final class OpenHours implements Whenable {
      * $O(1)$ scalar bit testing evaluating in ~2.0 nanoseconds.
      */
     public boolean isOpen(LocalDateTime dt) {
-        // No empty / always-open guards: the baked bitmask is all-zero for an
-        // empty schedule and all-one for 24/7, so the bit test is already exact.
-        long[] bm = bitmask();
+        long[] bm = bitmask;
         int weekMinute = getWeekMinute(dt);
+        if (bm == null) {
+            // Lazily-masked parseUncached result: scan its disjoint ascending windows.
+            short[] b = bounds;
+            for (int i = 0; i < b.length; i += 2) {
+                if (weekMinute < b[i]) return false;
+                if (weekMinute < b[i + 1]) return true;
+            }
+            return false;
+        }
+        // No empty / always-open guards: the eager bitmask is all-zero for an
+        // empty schedule and all-one for 24/7, so the bit test is already exact.
         return (bm[weekMinute >> 6] & (1L << weekMinute)) != 0;
     }
 
@@ -300,7 +463,7 @@ public final class OpenHours implements Whenable {
 
     public Duration getTimeToOpen(LocalDateTime from) {
         if (bounds.length == 0) return null;
-        if (alwaysOpen) return Duration.ZERO;
+        if (minWindowSeconds == ALWAYS_OPEN_SECONDS) return Duration.ZERO;
 
         int t = getWeekMinute(from);
         int entry = deltaTable()[t];
@@ -313,7 +476,7 @@ public final class OpenHours implements Whenable {
         long reqSeconds = required.getSeconds();
         long reqNanos = nanosOfDuration(required, reqSeconds);
         if (reqNanos <= 0) return Duration.ZERO;
-        if (alwaysOpen) {
+        if (minWindowSeconds == ALWAYS_OPEN_SECONDS) {
             return reqNanos > (long) maxWindowSeconds * 1_000_000_000L ? null : Duration.ZERO;
         }
         int t = getWeekMinute(from);
@@ -415,18 +578,22 @@ public final class OpenHours implements Whenable {
         long reqSeconds = duration.getSeconds();
         long reqNanos = nanosOfDuration(duration, reqSeconds);
         if (reqNanos <= 0) return from;
-        if (alwaysOpen) {
-            return reqNanos > (long) maxWindowSeconds * 1_000_000_000L ? null : from;
+        if (reqNanos > (long) maxWindowSeconds * 1_000_000_000L) return null;
+        if (minWindowSeconds == ALWAYS_OPEN_SECONDS) return from;
+        if (reqNanos > (long) minWindowSeconds * 1_000_000_000L) {
+            return whenSlow(from, reqNanos);
         }
         int mod = minuteOfDay(from);
+        int minutes = fastMinutesToOpen(from, weekMinute(from, mod), reqNanos);
+        if (minutes == 0) return from;
+        return plusMinuteAligned(from, mod, minutes);
+    }
+
+    /** General duration search for schedules whose shortest opening run is too short. */
+    private LocalDateTime whenSlow(LocalDateTime from, long reqNanos) {
+        int mod = minuteOfDay(from);
         int t = weekMinute(from, mod);
-        int minutes;
-        if (reqNanos <= (long) minWindowSeconds * 1_000_000_000L) {
-            minutes = fastMinutesToOpen(from, t, reqNanos);
-        } else {
-            if (reqNanos > (long) maxWindowSeconds * 1_000_000_000L) return null;
-            minutes = slowMinutesToOpen(from, t, reqNanos, minutesCeil(reqNanos));
-        }
+        int minutes = slowMinutesToOpen(from, t, reqNanos, minutesCeil(reqNanos));
         if (minutes < 0) return null;
         if (minutes == 0) return from;
         return plusMinuteAligned(from, mod, minutes);
@@ -444,8 +611,48 @@ public final class OpenHours implements Whenable {
             return LocalDateTime.of(date, MinuteTimes.TIMES[minuteOfDay]);
         }
         int dayShift = minuteOfDay / 1440;
-        return LocalDateTime.of(date.plusDays(dayShift),
+        return LocalDateTime.of(plusDaysCached(date, dayShift),
                 MinuteTimes.TIMES[minuteOfDay - dayShift * 1440]);
+    }
+
+    /**
+     * Immutable recent {@link LocalDate} cache. Every internal caller of
+     * {@link #plusDaysCached} waits at most one week, so target dates repeat heavily
+     * in rolling queries; reusing immutable {@link LocalDate} instances avoids both a
+     * new allocation and the generic month rollover. Slots are validated by value, so
+     * concurrent overwrites or hash collisions can only cause a recompute.
+     */
+    private static final class DateCache {
+        static final LocalDate[] DATES = new LocalDate[128];
+    }
+
+    private static LocalDate plusDaysCached(LocalDate date, int days) {
+        int year = date.getYear();
+        int month = date.getMonthValue();
+        int day = date.getDayOfMonth() + days;
+        int dim = DAYS_IN_MONTH[month - 1];
+        if (month == 2 && (year & 3) == 0 && (year % 100 != 0 || year % 400 == 0)) {
+            dim = 29;
+        }
+        if (day > dim) {
+            day -= dim;
+            if (++month == 13) {
+                month = 1;
+                year++;
+            }
+        }
+        LocalDate[] cache = DateCache.DATES;
+        int slot = ((month << 5) | day) & 127;
+        LocalDate cached = cache[slot];
+        if (cached != null
+                && cached.getYear() == year
+                && cached.getMonthValue() == month
+                && cached.getDayOfMonth() == day) {
+            return cached;
+        }
+        LocalDate created = LocalDate.of(year, month, day);
+        cache[slot] = created;
+        return created;
     }
 
     /**
@@ -485,7 +692,7 @@ public final class OpenHours implements Whenable {
 
     public LocalDateTime getCurrentShiftEnd(LocalDateTime dt) {
         if (bounds.length == 0) return null;
-        if (alwaysOpen) return dt.plusWeeks(52);
+        if (minWindowSeconds == ALWAYS_OPEN_SECONDS) return dt.plusWeeks(52);
 
         int mod = minuteOfDay(dt);
         int t = weekMinute(dt, mod);
@@ -506,7 +713,7 @@ public final class OpenHours implements Whenable {
 
     public NextDurResult nextDur(LocalDateTime dt) {
         if (bounds.length == 0) return new NextDurResult(false, Duration.ZERO);
-        if (alwaysOpen) return new NextDurResult(true, Duration.ofDays(365));
+        if (minWindowSeconds == ALWAYS_OPEN_SECONDS) return new NextDurResult(true, Duration.ofDays(365));
 
         int t = getWeekMinute(dt);
         int entry = deltaTable()[t];
@@ -516,7 +723,7 @@ public final class OpenHours implements Whenable {
 
     public NextDateResult nextDate(LocalDateTime dt) {
         if (bounds.length == 0) return new NextDateResult(false, dt);
-        if (alwaysOpen) return new NextDateResult(true, dt.plusDays(365));
+        if (minWindowSeconds == ALWAYS_OPEN_SECONDS) return new NextDateResult(true, dt.plusDays(365));
 
         int mod = minuteOfDay(dt);
         int t = weekMinute(dt, mod);
@@ -548,7 +755,9 @@ public final class OpenHours implements Whenable {
      * O(MINUTES_PER_WEEK) regardless of the number of windows.
      */
     private int[] buildDeltaTable() {
-        final long[] bm = bitmask();
+        final long[] bm = bitmask != null
+                ? bitmask
+                : buildBitmask(bounds, isAlwaysOpen());
         final int[] table = new int[MINUTES_PER_WEEK];
         final int[] trans = new int[MINUTES_PER_WEEK];
         int tn = 0;
@@ -716,7 +925,7 @@ public final class OpenHours implements Whenable {
      * or the range list overflows, at which point the already-collected ranges are
      * replayed so nothing is parsed twice.
      */
-    private static OpenHours parseUncachedTrimmed(String expression) {
+    private static OpenHours parseUncachedTrimmed(String expression, boolean publishMask) {
         ParseScratch sc = SCRATCH.get();
         int len = expression.length();
         char[] chars = sc.chars;
@@ -737,7 +946,7 @@ public final class OpenHours implements Whenable {
             // Stream one rule's tokens, stopping at the terminator or end of input.
             while (i < len) {
                 char c = chars[i];
-                if (c > 127) return parseUncachedTrimmedSlow(expression);
+                if (c > 127) return parseUncachedTrimmedSlow(expression, publishMask);
                 if (isRuleWhitespace(c)) {
                     i++;
                     continue;
@@ -749,7 +958,7 @@ public final class OpenHours implements Whenable {
                 int ts = i;
                 while (i < len) {
                     c = chars[i];
-                    if (c > 127) return parseUncachedTrimmedSlow(expression);
+                    if (c > 127) return parseUncachedTrimmedSlow(expression, publishMask);
                     if (c == ';') break;
                     if (c <= ' ' && isRuleWhitespace(c)) break;
                     if (!ruleOff) {
@@ -803,9 +1012,20 @@ public final class OpenHours implements Whenable {
         }
 
         if (!bitmaskMode) {
-            return new OpenHours(expression, mergeRangesToBounds(sc), null);
+            short[] merged = mergeRangesToBounds(sc);
+            return new OpenHours(expression, merged, publishMask ? buildEagerBitmask(merged) : null);
         }
-        return new OpenHours(expression, buildWindows(sc), null);
+        short[] windows = buildWindows(sc);
+        return new OpenHours(expression, windows, publishMask ? buildEagerBitmask(windows) : null);
+    }
+
+    /**
+     * Builds the shared constant masks or a bitmask for an interned parse result whose
+     * window bounds were just derived. {@code parseUncached} skips this allocation.
+     */
+    private static long[] buildEagerBitmask(short[] bounds) {
+        boolean always = bounds.length == 2 && bounds[0] == 0 && bounds[1] == MINUTES_PER_WEEK;
+        return buildBitmask(bounds, always);
     }
 
     /**
@@ -1246,7 +1466,7 @@ public final class OpenHours implements Whenable {
     }
 
     /** Slow path for expressions containing non-ASCII characters, preserving Unicode semantics. */
-    private static OpenHours parseUncachedTrimmedSlow(String expression) {
+    private static OpenHours parseUncachedTrimmedSlow(String expression, boolean publishMask) {
         // Accumulate open minutes directly into the week bitmask (158 words) instead of a
         // one-byte-per-minute boolean[10080] scratch array, keeping the per-parse cost
         // proportional to the number of rules rather than to MINUTES_PER_WEEK.
@@ -1327,7 +1547,7 @@ public final class OpenHours implements Whenable {
         // boolean scratch array.
         short[] winBounds = buildWindows(bm);
 
-        return new OpenHours(expression, winBounds, null);
+        return new OpenHours(expression, winBounds, publishMask ? bm : null);
     }
 
     private static short[] buildWindows(long[] bm) {
