@@ -462,8 +462,9 @@ public final class OpenHours implements Whenable {
     }
 
     public Duration getTimeToOpen(LocalDateTime from) {
-        if (bounds.length == 0) return null;
-        if (minWindowSeconds == ALWAYS_OPEN_SECONDS) return Duration.ZERO;
+        int min = minWindowSeconds;
+        if (min == 0) return null;
+        if (min == ALWAYS_OPEN_SECONDS) return Duration.ZERO;
 
         int t = getWeekMinute(from);
         int entry = deltaTable()[t];
@@ -472,31 +473,37 @@ public final class OpenHours implements Whenable {
     }
 
     public Duration getTimeToOpenForDuration(LocalDateTime from, Duration required) {
-        if (bounds.length == 0) return null;
+        int min = minWindowSeconds;
+        if (min == 0) return null;
         long reqSeconds = required.getSeconds();
-        long reqNanos = nanosOfDuration(required, reqSeconds);
-        if (reqNanos <= 0) return Duration.ZERO;
-        if (minWindowSeconds == ALWAYS_OPEN_SECONDS) {
-            return reqNanos > (long) maxWindowSeconds * 1_000_000_000L ? null : Duration.ZERO;
+        int reqNano = required.getNano();
+        if (reqSeconds < 0) {
+            // Preserve toNanos' overflow exception for extreme durations.
+            required.toNanos();
+            return Duration.ZERO;
         }
+        if (reqSeconds >= 9_223_372_036L) {
+            required.toNanos();
+            return null; // Longer than any week.
+        }
+        if (reqSeconds == 0 && reqNano == 0) return Duration.ZERO;
+        if (min == ALWAYS_OPEN_SECONDS) {
+            return reqSeconds > maxWindowSeconds
+                    || (reqSeconds == maxWindowSeconds && reqNano > 0) ? null : Duration.ZERO;
+        }
+        boolean fitsShortest = reqSeconds < min || (reqSeconds == min && reqNano == 0);
         int t = getWeekMinute(from);
         int minutes;
-        if (reqNanos <= (long) minWindowSeconds * 1_000_000_000L) {
-            minutes = fastMinutesToOpen(from, t, reqNanos);
+        if (fitsShortest) {
+            minutes = fastMinutesToOpen(from, t, reqSeconds, reqNano);
         } else {
-            if (reqNanos > (long) maxWindowSeconds * 1_000_000_000L) return null;
+            if (reqSeconds > maxWindowSeconds
+                    || (reqSeconds == maxWindowSeconds && reqNano > 0)) return null;
+            long reqNanos = reqSeconds * 1_000_000_000L + reqNano;
             minutes = slowMinutesToOpen(from, t, reqNanos, minutesCeil(reqNanos));
         }
         if (minutes < 0) return null;
         return minutes == 0 ? Duration.ZERO : waitDuration(minutes, from);
-    }
-
-    /** {@code d.toNanos()} with a multiplication-free fast path for ordinary durations. */
-    private static long nanosOfDuration(Duration d, long seconds) {
-        if (seconds >= 0 && seconds < 9_223_372_036L) {
-            return seconds * 1_000_000_000L + d.getNano();
-        }
-        return d.toNanos();
     }
 
     /**
@@ -514,7 +521,7 @@ public final class OpenHours implements Whenable {
      * stay small enough for the JIT to inline into {@link #getTimeToOpenForDuration}
      * and {@link #when}.
      */
-    private int fastMinutesToOpen(LocalDateTime from, int t, long reqNanos) {
+    private int fastMinutesToOpen(LocalDateTime from, int t, long reqSeconds, int reqNano) {
         // Every opening window is long enough. The per-minute delta table then
         // answers both the closed case (wait for the next opening) and the open
         // case (fits until close, or wait for the opening after this close).
@@ -523,6 +530,7 @@ public final class OpenHours implements Whenable {
         if ((entry & TBL_OPEN) == 0) {
             return deltaMin;
         }
+        long reqNanos = reqSeconds * 1_000_000_000L + reqNano;
         if ((long) deltaMin * 60_000_000_000L - subNanos(from) >= reqNanos) {
             return 0;
         }
@@ -574,19 +582,33 @@ public final class OpenHours implements Whenable {
 
     @Override
     public LocalDateTime when(LocalDateTime from, Duration duration) {
-        if (bounds.length == 0) return null;
+        int min = minWindowSeconds;
+        if (min == 0) return null;
         long reqSeconds = duration.getSeconds();
-        long reqNanos = nanosOfDuration(duration, reqSeconds);
-        if (reqNanos <= 0) return from;
-        if (reqNanos > (long) maxWindowSeconds * 1_000_000_000L) return null;
-        if (minWindowSeconds == ALWAYS_OPEN_SECONDS) return from;
-        if (reqNanos > (long) minWindowSeconds * 1_000_000_000L) {
-            return whenSlow(from, reqNanos);
+        int reqNano = duration.getNano();
+        if (reqSeconds < 0) {
+            // Preserve toNanos' overflow exception for extreme durations.
+            duration.toNanos();
+            return from;
         }
-        int mod = minuteOfDay(from);
-        int minutes = fastMinutesToOpen(from, weekMinute(from, mod), reqNanos);
-        if (minutes == 0) return from;
-        return plusMinuteAligned(from, mod, minutes);
+        if (reqSeconds >= 9_223_372_036L) {
+            duration.toNanos();
+            return null; // Longer than any week.
+        }
+        if (reqSeconds == 0 && reqNano == 0) return from;
+        boolean fitsShortest = reqSeconds < min || (reqSeconds == min && reqNano == 0);
+        if (fitsShortest) {
+            if (min == ALWAYS_OPEN_SECONDS) return from;
+            int mod = minuteOfDay(from);
+            int minutes = fastMinutesToOpen(from, weekMinute(from, mod), reqSeconds, reqNano);
+            if (minutes == 0) return from;
+            return plusMinuteAligned(from, mod, minutes);
+        }
+        if (min == ALWAYS_OPEN_SECONDS) return null;
+        if (reqSeconds > maxWindowSeconds
+                || (reqSeconds == maxWindowSeconds && reqNano > 0)) return null;
+        long reqNanos = reqSeconds * 1_000_000_000L + reqNano;
+        return whenSlow(from, reqNanos);
     }
 
     /** General duration search for schedules whose shortest opening run is too short. */
@@ -607,12 +629,12 @@ public final class OpenHours implements Whenable {
     private static LocalDateTime plusMinuteAligned(LocalDateTime from, int mod, int deltaMinutes) {
         int minuteOfDay = mod + deltaMinutes;
         LocalDate date = from.toLocalDate();
-        if (minuteOfDay < 1440) {
-            return LocalDateTime.of(date, MinuteTimes.TIMES[minuteOfDay]);
+        if (minuteOfDay >= 1440) {
+            int dayShift = minuteOfDay / 1440;
+            date = plusDaysCached(date, dayShift);
+            minuteOfDay -= dayShift * 1440;
         }
-        int dayShift = minuteOfDay / 1440;
-        return LocalDateTime.of(plusDaysCached(date, dayShift),
-                MinuteTimes.TIMES[minuteOfDay - dayShift * 1440]);
+        return LocalDateTime.of(date, MinuteTimes.TIMES[minuteOfDay]);
     }
 
     /**
@@ -691,8 +713,9 @@ public final class OpenHours implements Whenable {
     }
 
     public LocalDateTime getCurrentShiftEnd(LocalDateTime dt) {
-        if (bounds.length == 0) return null;
-        if (minWindowSeconds == ALWAYS_OPEN_SECONDS) return dt.plusWeeks(52);
+        int min = minWindowSeconds;
+        if (min == 0) return null;
+        if (min == ALWAYS_OPEN_SECONDS) return dt.plusWeeks(52);
 
         int mod = minuteOfDay(dt);
         int t = weekMinute(dt, mod);
@@ -712,8 +735,9 @@ public final class OpenHours implements Whenable {
     }
 
     public NextDurResult nextDur(LocalDateTime dt) {
-        if (bounds.length == 0) return new NextDurResult(false, Duration.ZERO);
-        if (minWindowSeconds == ALWAYS_OPEN_SECONDS) return new NextDurResult(true, Duration.ofDays(365));
+        int min = minWindowSeconds;
+        if (min == 0) return new NextDurResult(false, Duration.ZERO);
+        if (min == ALWAYS_OPEN_SECONDS) return new NextDurResult(true, Duration.ofDays(365));
 
         int t = getWeekMinute(dt);
         int entry = deltaTable()[t];
@@ -722,8 +746,9 @@ public final class OpenHours implements Whenable {
     }
 
     public NextDateResult nextDate(LocalDateTime dt) {
-        if (bounds.length == 0) return new NextDateResult(false, dt);
-        if (minWindowSeconds == ALWAYS_OPEN_SECONDS) return new NextDateResult(true, dt.plusDays(365));
+        int min = minWindowSeconds;
+        if (min == 0) return new NextDateResult(false, dt);
+        if (min == ALWAYS_OPEN_SECONDS) return new NextDateResult(true, dt.plusDays(365));
 
         int mod = minuteOfDay(dt);
         int t = weekMinute(dt, mod);
@@ -832,6 +857,11 @@ public final class OpenHours implements Whenable {
         if ((c >> 14) == key) {
             return (int) (c & 0x3FFFL);
         }
+        return computeDayBase(dt, key);
+    }
+
+    /** Cold path for {@link #dayBaseOf}: derives the weekday and republishes the entry. */
+    private static int computeDayBase(LocalDateTime dt, long key) {
         int base = (dt.getDayOfWeek().getValue() - 1) * 1440;
         DAY_BASE_CACHE = (key << 14) | base;
         return base;
