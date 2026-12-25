@@ -115,6 +115,19 @@ public final class OpenHours implements Whenable {
      * retained footprint of parsed schedules.
      */
     private final short[] bounds;
+    /**
+     * Compact encoding of a simple single-rule schedule whose open minutes are one
+     * non-wrapping time interval {@code [start, end)} on each day of a weekday mask:
+     * {@code mask | (start << 7) | (end << 18)} (bits 0..6 mask, 7..17 start, 18..28
+     * end). Zero for every other schedule, whose windows live in {@link #bounds}.
+     * Such schedules need no window array at parse time; {@link #isOpen} tests the
+     * mask and interval directly and {@link #windows()} materializes pairs on demand.
+     */
+    private final int compact;
+    private static final int COMPACT_START_SHIFT = 7;
+    private static final int COMPACT_END_SHIFT = 18;
+    private static final int COMPACT_MASK = 0x7F;
+    private static final int COMPACT_TIME_MASK = 0x7FF;
     private volatile TimeWindow[] windows;
     /**
      * Week-minute bitmask. Interned {@link #parse(String)} results publish it eagerly
@@ -179,23 +192,59 @@ public final class OpenHours implements Whenable {
         return bm;
     }
 
+    private static long[] buildCompactBitmask(int mask, int start, int end) {
+        long[] bm = new long[BITMASK_WORDS];
+        while (mask != 0) {
+            int day = Integer.numberOfTrailingZeros(mask);
+            mask &= mask - 1;
+            applyBitRange(bm, day * 1440 + start, day * 1440 + end, true);
+        }
+        return bm;
+    }
+
     private TimeWindow[] windows() {
         TimeWindow[] ws = windows;
         if (ws == null) {
-            int n = bounds.length >> 1;
-            ws = new TimeWindow[n];
-            for (int i = 0, j = 0; i < bounds.length; i += 2, j++) {
-                ws[j] = new TimeWindow(bounds[i], bounds[i + 1]);
+            int c = compact;
+            if (c != 0) {
+                int mask = c & COMPACT_MASK;
+                int start = (c >>> COMPACT_START_SHIFT) & COMPACT_TIME_MASK;
+                int end = (c >>> COMPACT_END_SHIFT) & COMPACT_TIME_MASK;
+                ws = new TimeWindow[Integer.bitCount(mask)];
+                for (int j = 0; mask != 0; ) {
+                    int day = Integer.numberOfTrailingZeros(mask);
+                    mask &= mask - 1;
+                    ws[j++] = new TimeWindow(day * 1440 + start, day * 1440 + end);
+                }
+            } else {
+                int n = bounds.length >> 1;
+                ws = new TimeWindow[n];
+                for (int i = 0, j = 0; i < bounds.length; i += 2, j++) {
+                    ws[j] = new TimeWindow(bounds[i], bounds[i + 1]);
+                }
             }
             windows = ws;
         }
         return ws;
     }
 
+    /** Builds the compact single-rule schedule described by {@code mask/start/end}. */
+    private OpenHours(String raw, int compact, long[] bitmask) {
+        this.raw = raw;
+        this.bounds = EMPTY_BOUNDS;
+        this.bitmask = bitmask;
+        this.compact = compact;
+        int lenSeconds = (((compact >>> COMPACT_END_SHIFT) & COMPACT_TIME_MASK)
+                - ((compact >>> COMPACT_START_SHIFT) & COMPACT_TIME_MASK)) * 60;
+        this.minWindowSeconds = lenSeconds;
+        this.maxWindowSeconds = lenSeconds;
+    }
+
     private OpenHours(String raw, short[] bounds, long[] bitmask) {
         this.raw = raw;
         this.bounds = bounds;
         this.bitmask = bitmask;
+        this.compact = 0;
         int n = bounds.length >> 1;
         if (n == 1) {
             int lenSeconds = (bounds[1] - bounds[0]) * 60;
@@ -434,7 +483,7 @@ public final class OpenHours implements Whenable {
     }
 
     public boolean isEmpty() {
-        return bounds.length == 0;
+        return compact == 0 && bounds.length == 0;
     }
 
     /**
@@ -450,11 +499,25 @@ public final class OpenHours implements Whenable {
                 if (weekMinute < b[i]) return false;
                 if (weekMinute < b[i + 1]) return true;
             }
-            return false;
+            return compact != 0 && isOpenWithoutMask(weekMinute);
         }
         // No empty / always-open guards: the eager bitmask is all-zero for an
         // empty schedule and all-one for 24/7, so the bit test is already exact.
         return (bm[weekMinute >> 6] & (1L << weekMinute)) != 0;
+    }
+
+    /**
+     * Point query for a compact lazily-masked schedule: tests the weekday mask and
+     * the interval directly without materializing a window list. Kept out of
+     * {@link #isOpen} so the common eager-bitmask and window-list paths stay small.
+     */
+    private boolean isOpenWithoutMask(int weekMinute) {
+        int c = compact;
+        int day = weekMinute / 1440;
+        int mod = weekMinute - day * 1440;
+        int start = (c >>> COMPACT_START_SHIFT) & COMPACT_TIME_MASK;
+        int end = (c >>> COMPACT_END_SHIFT) & COMPACT_TIME_MASK;
+        return ((c >>> day) & 1) != 0 && mod >= start && mod < end;
     }
 
     public boolean match(LocalDateTime dt) {
@@ -530,9 +593,22 @@ public final class OpenHours implements Whenable {
         if ((entry & TBL_OPEN) == 0) {
             return deltaMin;
         }
-        long reqNanos = reqSeconds * 1_000_000_000L + reqNano;
-        if ((long) deltaMin * 60_000_000_000L - subNanos(from) >= reqNanos) {
-            return 0;
+        int second = from.getSecond();
+        int nano = from.getNano();
+        if ((second | nano) == 0) {
+            // Minute-aligned input: compare whole seconds without 64-bit scaling.
+            int remainingSeconds = deltaMin * 60;
+            int requiredSeconds = (int) reqSeconds;
+            if (remainingSeconds > requiredSeconds
+                    || (remainingSeconds == requiredSeconds && reqNano == 0)) {
+                return 0;
+            }
+        } else {
+            long reqNanos = reqSeconds * 1_000_000_000L + reqNano;
+            if ((long) deltaMin * 60_000_000_000L
+                    - (second * 1_000_000_000L + nano) >= reqNanos) {
+                return 0;
+            }
         }
         return deltaMin + (entry >>> TBL_NEXT_OPEN_SHIFT);
     }
@@ -630,7 +706,7 @@ public final class OpenHours implements Whenable {
         int minuteOfDay = mod + deltaMinutes;
         LocalDate date = from.toLocalDate();
         if (minuteOfDay >= 1440) {
-            int dayShift = minuteOfDay / 1440;
+            int dayShift = minuteOfDay < 2880 ? 1 : minuteOfDay / 1440;
             date = plusDaysCached(date, dayShift);
             minuteOfDay -= dayShift * 1440;
         }
@@ -652,15 +728,17 @@ public final class OpenHours implements Whenable {
         int year = date.getYear();
         int month = date.getMonthValue();
         int day = date.getDayOfMonth() + days;
-        int dim = DAYS_IN_MONTH[month - 1];
-        if (month == 2 && (year & 3) == 0 && (year % 100 != 0 || year % 400 == 0)) {
-            dim = 29;
-        }
-        if (day > dim) {
-            day -= dim;
-            if (++month == 13) {
-                month = 1;
-                year++;
+        if (day < 1 || day > 28) {
+            int dim = DAYS_IN_MONTH[month - 1];
+            if (month == 2 && (year & 3) == 0 && (year % 100 != 0 || year % 400 == 0)) {
+                dim = 29;
+            }
+            if (day > dim) {
+                day -= dim;
+                if (++month == 13) {
+                    month = 1;
+                    year++;
+                }
             }
         }
         LocalDate[] cache = DateCache.DATES;
@@ -719,6 +797,14 @@ public final class OpenHours implements Whenable {
 
         int mod = minuteOfDay(dt);
         int t = weekMinute(dt, mod);
+        int c = compact;
+        if (c != 0) {
+            int day = t / 1440;
+            int start = (c >>> COMPACT_START_SHIFT) & COMPACT_TIME_MASK;
+            int end = (c >>> COMPACT_END_SHIFT) & COMPACT_TIME_MASK;
+            if (((c >>> day) & 1) == 0 || mod < start || mod >= end) return null;
+            return plusMinuteAligned(dt, mod, end - mod);
+        }
         int idx = findFirstWindowStartingAtOrAfter(t);
         int n = bounds.length >> 1;
         if (idx >= n || bounds[idx * 2] > t) {
@@ -782,7 +868,11 @@ public final class OpenHours implements Whenable {
     private int[] buildDeltaTable() {
         final long[] bm = bitmask != null
                 ? bitmask
-                : buildBitmask(bounds, isAlwaysOpen());
+                : compact != 0
+                        ? buildCompactBitmask(compact & COMPACT_MASK,
+                                (compact >>> COMPACT_START_SHIFT) & COMPACT_TIME_MASK,
+                                (compact >>> COMPACT_END_SHIFT) & COMPACT_TIME_MASK)
+                        : buildBitmask(bounds, isAlwaysOpen());
         final int[] table = new int[MINUTES_PER_WEEK];
         final int[] trans = new int[MINUTES_PER_WEEK];
         int tn = 0;
@@ -967,6 +1057,11 @@ public final class OpenHours implements Whenable {
         sc.rangeCount = 0;
         sc.rangeOverflow = false;
         boolean bitmaskMode = false;
+        int nonEmptyRules = 0;
+        boolean compactPending = false;
+        int compactMask = 0;
+        int compactStart = 0;
+        int compactEnd = 0;
         int i = 0;
 
         while (i < len) {
@@ -1030,10 +1125,32 @@ public final class OpenHours implements Whenable {
                     count = 1;
                 }
                 if (!bitmaskMode) {
-                    if (ruleOff || !collectIntervalsToRanges(sc, dayMask, count)) {
+                    if (compactPending) {
+                        // A second non-empty rule: fold the deferred single rule into
+                        // the general range list before processing this rule.
+                        compactPending = false;
+                        collectIntervalToDays(sc, compactMask, compactStart, compactEnd);
+                    }
+                    int start = 0;
+                    int end = 0;
+                    if (count == 1) {
+                        int p = sc.intervals[0];
+                        start = p >>> 14;
+                        end = p & 0x3FFF;
+                    }
+                    if (nonEmptyRules == 0 && !ruleOff && count == 1
+                            && start < end && end <= 1440 && !(start == 0 && end == 1440)) {
+                        // Single positive rule with one non-wrapping, non-full-day
+                        // interval: representable directly without a window array.
+                        compactPending = true;
+                        compactMask = dayMask;
+                        compactStart = start;
+                        compactEnd = end;
+                    } else if (ruleOff || !collectIntervalsToRanges(sc, dayMask, count)) {
                         enterBitmaskMode(sc);
                         bitmaskMode = true;
                     }
+                    nonEmptyRules++;
                 }
                 if (bitmaskMode) {
                     applyIntervalsToBitmask(sc, dayMask, count, !ruleOff);
@@ -1041,6 +1158,15 @@ public final class OpenHours implements Whenable {
             }
         }
 
+        if (compactPending) {
+            int packed = compactMask
+                    | (compactStart << COMPACT_START_SHIFT)
+                    | (compactEnd << COMPACT_END_SHIFT);
+            long[] bm = publishMask
+                    ? buildCompactBitmask(compactMask, compactStart, compactEnd)
+                    : null;
+            return new OpenHours(expression, packed, bm);
+        }
         if (!bitmaskMode) {
             short[] merged = mergeRangesToBounds(sc);
             return new OpenHours(expression, merged, publishMask ? buildEagerBitmask(merged) : null);
