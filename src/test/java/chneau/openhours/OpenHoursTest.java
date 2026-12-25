@@ -145,6 +145,39 @@ public class OpenHoursTest {
     }
 
     @Test
+    public void testGetTimeToOpenForDurationSubSecondEdges() {
+        // Windows are 90m (11:00-12:30) and 120m (08:00-10:00); shortest is 90m.
+        var oh = OpenHours.parse("Mo 08:00-10:00, 11:00-12:30");
+        var from = MONDAY_MIDNIGHT.plusHours(10).plusMinutes(30);
+
+        // Exactly the shortest window still fits the next 90m opening.
+        assertEquals(Duration.ofMinutes(30),
+                oh.getTimeToOpenForDuration(from, Duration.ofMinutes(90)));
+
+        // 90m + 0.5s no longer fits the 90m window, so it must wait for the 120m
+        // window on the next Monday.
+        var slightlyOver90 = Duration.ofSeconds(5400, 500_000_000);
+        assertEquals(Duration.ofSeconds((6L * 24 + 21) * 3600 + 30 * 60),
+                oh.getTimeToOpenForDuration(from, slightlyOver90));
+        assertEquals(LocalDateTime.of(2026, 5, 25, 8, 0),
+                oh.when(from, slightlyOver90));
+
+        // 120m + 0.5s exceeds the longest window and never fits.
+        var slightlyOver120 = Duration.ofSeconds(7200, 500_000_000);
+        assertNull(oh.getTimeToOpenForDuration(from, slightlyOver120));
+        assertNull(oh.when(from, slightlyOver120));
+
+        // Same sub-second threshold for 24/7 (whose single window spans a full week).
+        var always = OpenHours.parse("24/7");
+        assertEquals(Duration.ZERO,
+                always.getTimeToOpenForDuration(from, Duration.ofSeconds(7L * 24 * 3600)));
+        assertNull(always.getTimeToOpenForDuration(from,
+                Duration.ofSeconds(7L * 24 * 3600, 1)));
+        assertEquals(from, always.when(from, Duration.ofSeconds(7L * 24 * 3600)));
+        assertNull(always.when(from, Duration.ofSeconds(7L * 24 * 3600, 1)));
+    }
+
+    @Test
     public void testNextDurAndNextDate() {
         var oh = OpenHours.parse("Mo 08:00-18:00");
         var resDur = oh.nextDur(MONDAY_MIDNIGHT.plusHours(10));
