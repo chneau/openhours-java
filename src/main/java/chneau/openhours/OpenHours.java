@@ -493,13 +493,16 @@ public final class OpenHours implements Whenable {
         long[] bm = bitmask;
         int weekMinute = getWeekMinute(dt);
         if (bm == null) {
-            // Lazily-masked parseUncached result: scan its disjoint ascending windows.
+            // Lazily-masked parseUncached result: a compact schedule has no window
+            // list, so test it directly; otherwise scan the disjoint ascending windows.
+            int c = compact;
+            if (c != 0) return isOpenWithoutMask(weekMinute, c);
             short[] b = bounds;
             for (int i = 0; i < b.length; i += 2) {
                 if (weekMinute < b[i]) return false;
                 if (weekMinute < b[i + 1]) return true;
             }
-            return compact != 0 && isOpenWithoutMask(weekMinute);
+            return false;
         }
         // No empty / always-open guards: the eager bitmask is all-zero for an
         // empty schedule and all-one for 24/7, so the bit test is already exact.
@@ -511,8 +514,7 @@ public final class OpenHours implements Whenable {
      * the interval directly without materializing a window list. Kept out of
      * {@link #isOpen} so the common eager-bitmask and window-list paths stay small.
      */
-    private boolean isOpenWithoutMask(int weekMinute) {
-        int c = compact;
+    private static boolean isOpenWithoutMask(int weekMinute, int c) {
         int day = weekMinute / 1440;
         int mod = weekMinute - day * 1440;
         int start = (c >>> COMPACT_START_SHIFT) & COMPACT_TIME_MASK;
@@ -540,14 +542,12 @@ public final class OpenHours implements Whenable {
         if (min == 0) return null;
         long reqSeconds = required.getSeconds();
         int reqNano = required.getNano();
-        if (reqSeconds < 0) {
-            // Preserve toNanos' overflow exception for extreme durations.
+        // One unsigned range test covers both negative durations and durations
+        // long enough to overflow toNanos; the latter still calls toNanos to
+        // preserve its ArithmeticException for extreme inputs.
+        if (Long.compareUnsigned(reqSeconds, 9_223_372_036L) >= 0) {
             required.toNanos();
-            return Duration.ZERO;
-        }
-        if (reqSeconds >= 9_223_372_036L) {
-            required.toNanos();
-            return null; // Longer than any week.
+            return reqSeconds < 0 ? Duration.ZERO : null;
         }
         if (reqSeconds == 0 && reqNano == 0) return Duration.ZERO;
         if (min == ALWAYS_OPEN_SECONDS) {
@@ -556,15 +556,14 @@ public final class OpenHours implements Whenable {
         }
         boolean fitsShortest = reqSeconds < min || (reqSeconds == min && reqNano == 0);
         int t = getWeekMinute(from);
-        int minutes;
         if (fitsShortest) {
-            minutes = fastMinutesToOpen(from, t, reqSeconds, reqNano);
-        } else {
-            if (reqSeconds > maxWindowSeconds
-                    || (reqSeconds == maxWindowSeconds && reqNano > 0)) return null;
-            long reqNanos = reqSeconds * 1_000_000_000L + reqNano;
-            minutes = slowMinutesToOpen(from, t, reqNanos, minutesCeil(reqNanos));
+            int minutes = fastMinutesToOpen(from, t, reqSeconds, reqNano);
+            return minutes == 0 ? Duration.ZERO : waitDuration(minutes, from);
         }
+        if (reqSeconds > maxWindowSeconds
+                || (reqSeconds == maxWindowSeconds && reqNano > 0)) return null;
+        long reqNanos = reqSeconds * 1_000_000_000L + reqNano;
+        int minutes = slowMinutesToOpen(from, t, reqNanos, minutesCeil(reqNanos));
         if (minutes < 0) return null;
         return minutes == 0 ? Duration.ZERO : waitDuration(minutes, from);
     }
@@ -662,14 +661,9 @@ public final class OpenHours implements Whenable {
         if (min == 0) return null;
         long reqSeconds = duration.getSeconds();
         int reqNano = duration.getNano();
-        if (reqSeconds < 0) {
-            // Preserve toNanos' overflow exception for extreme durations.
+        if (Long.compareUnsigned(reqSeconds, 9_223_372_036L) >= 0) {
             duration.toNanos();
-            return from;
-        }
-        if (reqSeconds >= 9_223_372_036L) {
-            duration.toNanos();
-            return null; // Longer than any week.
+            return reqSeconds < 0 ? from : null;
         }
         if (reqSeconds == 0 && reqNano == 0) return from;
         boolean fitsShortest = reqSeconds < min || (reqSeconds == min && reqNano == 0);
@@ -721,14 +715,30 @@ public final class OpenHours implements Whenable {
      * concurrent overwrites or hash collisions can only cause a recompute.
      */
     private static final class DateCache {
-        static final LocalDate[] DATES = new LocalDate[128];
+        static final DateEntry[] DATES = new DateEntry[512];
     }
 
+    /**
+     * Immutable cached result for one {@code month/day} slot. The slot already encodes
+     * the resulting month and day, so a hit only needs to compare the year against
+     * this entry instead of reading three {@link LocalDate} getters on both sides.
+     */
+    private static final class DateEntry {
+        final int year;
+        final LocalDate date;
+
+        DateEntry(int year, LocalDate date) {
+            this.year = year;
+            this.date = date;
+        }
+    }
+
+    /** Adds a positive number of days (internal callers pass 1..7). */
     private static LocalDate plusDaysCached(LocalDate date, int days) {
         int year = date.getYear();
         int month = date.getMonthValue();
         int day = date.getDayOfMonth() + days;
-        if (day < 1 || day > 28) {
+        if (day > 28) {
             int dim = DAYS_IN_MONTH[month - 1];
             if (month == 2 && (year & 3) == 0 && (year % 100 != 0 || year % 400 == 0)) {
                 dim = 29;
@@ -741,17 +751,14 @@ public final class OpenHours implements Whenable {
                 }
             }
         }
-        LocalDate[] cache = DateCache.DATES;
-        int slot = ((month << 5) | day) & 127;
-        LocalDate cached = cache[slot];
-        if (cached != null
-                && cached.getYear() == year
-                && cached.getMonthValue() == month
-                && cached.getDayOfMonth() == day) {
-            return cached;
+        DateEntry[] cache = DateCache.DATES;
+        int slot = (month << 5) | day;
+        DateEntry cached = cache[slot];
+        if (cached != null && cached.year == year) {
+            return cached.date;
         }
         LocalDate created = LocalDate.of(year, month, day);
-        cache[slot] = created;
+        cache[slot] = new DateEntry(year, created);
         return created;
     }
 
