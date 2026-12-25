@@ -1533,7 +1533,7 @@ public final class OpenHours implements Whenable {
         }
         int h = (h0 - '0') * 10 + (h1 - '0');
         int m = (m0 - '0') * 10 + (m1 - '0');
-        return h <= 24 && m < 60 ? h * 60 + m : -1;
+        return (h < 24 || (h == 24 && m == 0)) ? h * 60 + m : -1;
     }
 
     /**
@@ -1962,7 +1962,7 @@ public final class OpenHours implements Whenable {
             if (h0 >= '0' && h0 <= '9' && m0 >= '0' && m0 <= '9' && m1 >= '0' && m1 <= '9') {
                 int h = h0 - '0';
                 int m = (m0 - '0') * 10 + (m1 - '0');
-                return h <= 24 && m < 60 ? h * 60 + m : -1;
+                return (h < 24 || (h == 24 && m == 0)) ? h * 60 + m : -1;
             }
         }
         return parseMinuteOfDaySlow(s, a, b);
@@ -1980,7 +1980,7 @@ public final class OpenHours implements Whenable {
         }
         int h = (h0 - '0') * 10 + (h1 - '0');
         int m = (m0 - '0') * 10 + (m1 - '0');
-        return h <= 24 && m < 60 ? h * 60 + m : -1;
+        return (h < 24 || (h == 24 && m == 0)) ? h * 60 + m : -1;
     }
 
     /** General {@code H:MM}/{@code HH:MM} parser for layouts the fixed-width paths miss. */
@@ -1994,14 +1994,14 @@ public final class OpenHours implements Whenable {
         int h = parseSmallInt(s, hStart, hEnd);
         int m = parseSmallInt(s, mStart, mEnd);
         if (h >= 0 && m >= 0) {
-            if (h <= 24 && m < 60) return h * 60 + m;
+            if (h < 24 || (h == 24 && m == 0)) return h * 60 + m;
             return -1;
         }
         long hl = parseIntRange(s, a, colon);
         if (hl == BAD_INT) return -1;
         long ml = parseIntRange(s, colon + 1, b);
         if (ml == BAD_INT) return -1;
-        if (hl <= 24 && ml < 60) return (int) (hl * 60 + ml);
+        if (hl < 24 || (hl == 24 && ml == 0)) return (int) (hl * 60 + ml);
         return -1;
     }
 
@@ -2346,7 +2346,7 @@ public final class OpenHours implements Whenable {
         try {
             int h = Integer.parseInt(time.substring(0, colonIdx).trim());
             int m = Integer.parseInt(time.substring(colonIdx + 1).trim());
-            if (h <= 24 && m < 60) {
+            if (h < 24 || (h == 24 && m == 0)) {
                 return h * 60 + m;
             }
         } catch (NumberFormatException ignored) {}
