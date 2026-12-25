@@ -225,7 +225,8 @@ public class OpenHoursBenchmarks {
                 m9.ms(), m9.ms() * 1000.0 / m9.total(), (double) m9.alloc() / m9.total());
 
         // 10. Simulation Stress Test (5,000 unique objects): precomputed distinct
-        // expressions parsed through the uncached parser.
+        // expressions parsed through the uncached parser, each followed by one
+        // representative isOpen query at the fixed Monday 10:00 timestamp.
         String[] stressPool = new String[5000];
         for (int i = 0; i < stressPool.length; i++) {
             int hStart = 6 + (i % 12);
@@ -237,7 +238,8 @@ public class OpenHoursBenchmarks {
         Measurement m10 = measure(5000, threadBean, () -> {
             long sum = 0;
             for (int i = 0; i < 5000; i++) {
-                sum += OpenHours.parseUncached(stressPool[i]).getRaw().length();
+                var parsed = OpenHours.parseUncached(stressPool[i]);
+                if (parsed.isOpen(fixedTime)) sum++;
             }
             return sum;
         });
