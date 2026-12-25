@@ -341,26 +341,39 @@ public final class OpenHours implements Whenable {
         if (len == 0) {
             return EMPTY;
         }
+        // Try the strict fixed-width shapes before inspecting the first/last
+        // characters for whitespace: they validate every position themselves, so
+        // a match cannot be padded and skips the duplicate character reads.
+        if (len == 14 || len == 17) {
+            long simple = tryParseFixedSimpleRule(expression, len);
+            if (simple >= 0) {
+                return simpleSingleRule(expression,
+                        (int) (simple & 0x7F),
+                        (int) ((simple >>> SIMPLE_START_SHIFT) & 0xFFF),
+                        (int) ((simple >>> SIMPLE_END_SHIFT) & 0x1FFF),
+                        false);
+            }
+        }
         String trimmed = expression;
         if (expression.charAt(0) <= ' ' || expression.charAt(len - 1) <= ' ') {
             trimmed = expression.trim();
             if (trimmed.isEmpty()) {
                 return EMPTY;
             }
-        }
-        int trimmedLen = trimmed.length();
-        if (trimmedLen == 4 && "24/7".equalsIgnoreCase(trimmed)) {
-            return ALWAYS_OPEN;
-        }
-        if (trimmedLen == 14 || trimmedLen == 17) {
-            long simple = tryParseFixedSimpleRule(trimmed, trimmedLen);
-            if (simple >= 0) {
-                return simpleSingleRule(trimmed,
-                        (int) (simple & 0x7F),
-                        (int) ((simple >>> SIMPLE_START_SHIFT) & 0xFFF),
-                        (int) ((simple >>> SIMPLE_END_SHIFT) & 0x1FFF),
-                        false);
+            int trimmedLen = trimmed.length();
+            if (trimmedLen == 14 || trimmedLen == 17) {
+                long simple = tryParseFixedSimpleRule(trimmed, trimmedLen);
+                if (simple >= 0) {
+                    return simpleSingleRule(trimmed,
+                            (int) (simple & 0x7F),
+                            (int) ((simple >>> SIMPLE_START_SHIFT) & 0xFFF),
+                            (int) ((simple >>> SIMPLE_END_SHIFT) & 0x1FFF),
+                            false);
+                }
             }
+        }
+        if (trimmed.length() == 4 && "24/7".equalsIgnoreCase(trimmed)) {
+            return ALWAYS_OPEN;
         }
         return parseUncachedTrimmed(trimmed, false);
     }
