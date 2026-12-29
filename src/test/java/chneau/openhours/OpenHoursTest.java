@@ -130,6 +130,23 @@ public class OpenHoursTest {
     }
 
     @Test
+    public void testZeroWaitResultsAreIndependent() {
+        var now = MONDAY_MIDNIGHT.plusHours(10);
+        var always = OpenHours.parse("24/7");
+        var weekdays = OpenHours.parse("Mo-Fr 09:00-17:00");
+        var wait = always.getTimeToOpen(now);
+        var slot = weekdays.getTimeToOpenForDuration(now, Duration.ofHours(1));
+        assertEquals(Duration.ZERO, wait);
+        assertEquals(Duration.ZERO, slot);
+
+        var adjusted = wait.plusMinutes(1);
+        assertEquals(Duration.ofMinutes(1), adjusted);
+        assertEquals(Duration.ZERO, slot);
+        assertEquals(Duration.ZERO, weekdays.getTimeToOpenForDuration(now, Duration.ofHours(1)));
+        assertEquals(Duration.ZERO, always.getTimeToOpen(now));
+    }
+
+    @Test
     public void testGetTimeToOpenForDuration() {
         var oh = OpenHours.parse("Mo 08:00-10:00, 11:00-17:00");
         // Need 4 hours starting at 09:00:

@@ -1208,11 +1208,27 @@ public final class OpenHours implements Whenable {
                 while (ts < te && chars[ts] <= ' ') ts++;
                 while (te > ts && chars[te - 1] <= ' ') te--;
                 if (ts >= te) continue;
+                if (isAllDayAlias(chars, ts, te)) {
+                    if (count < 16) sc.intervals[count++] = 1440;
+                    continue;
+                }
                 char c0 = chars[ts];
                 if ((c0 >= '0' && c0 <= '9') || c0 == '+') {
                     count = collectTimeToken(chars, ts, te, sc, count);
                 } else if ((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')) {
-                    dayMask |= parseDaysToken(chars, ts, te);
+                    int split = ts;
+                    while (split < te && (chars[split] < '0' || chars[split] > '9')) split++;
+                    if (split > ts && split < te) {
+                        int dm = parseDaysToken(chars, ts, split);
+                        if (dm != 0) {
+                            dayMask |= dm;
+                            count = collectTimeToken(chars, split, te, sc, count);
+                        } else {
+                            dayMask |= parseDaysToken(chars, ts, te);
+                        }
+                    } else {
+                        dayMask |= parseDaysToken(chars, ts, te);
+                    }
                 }
             }
 
@@ -1749,6 +1765,17 @@ public final class OpenHours implements Whenable {
             if (s[i] == ch) return i;
         }
         return -1;
+    }
+
+    private static boolean isAllDayAlias(char[] s, int start, int end) {
+        if (end - start != 4) return false;
+        char c0 = (char) (s[start] | 0x20);
+        char c1 = (char) (s[start + 1] | 0x20);
+        char c2 = (char) (s[start + 2] | 0x20);
+        char c3 = (char) (s[start + 3] | 0x20);
+        if (c0 == 'o' && c1 == 'p' && c2 == 'e' && c3 == 'n') return true;
+        return s[start] == '2' && s[start + 1] == '4'
+                && s[start + 2] == '/' && s[start + 3] == '7';
     }
 
     private static int parseDaysToken(char[] s, int start, int end) {

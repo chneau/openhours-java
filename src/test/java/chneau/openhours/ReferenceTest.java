@@ -18,10 +18,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 // variable times, months/years, constrained weekdays and comments are not
 // ported because they are outside this implementation's grammar/API.
 //
-// Java-specific exclusions (this JVM parser does not implement them):
-//   * bare "open" as a whole expression (parsed as empty here; not always-open)
-//   * a "24/7" or "open" token used as a rule inside a ';'-separated expression
-//     (only a standalone "24/7" expression is recognized as always-open)
 public class ReferenceTest {
 
     private static LocalDateTime ts(String s) {
@@ -121,7 +117,8 @@ public class ReferenceTest {
     @Test
     public void referenceTimeIntervals24x7Off() {
         var off24 = of("2012-10-01 00:00", "2012-10-01 15:00", "2012-10-01 16:00", "2012-10-08 00:00");
-        // NOTE: "24/7; ..." and "open; ..." are not implemented by this JVM parser, only "00:00-24:00; ...".
+        run("Time intervals 24/7 off", "24/7; Mo 15:00-16:00 off", "2012-10-01 0:00", "2012-10-08 0:00", off24);
+        run("Time intervals 24/7 off", "open; Mo 15:00-16:00 off", "2012-10-01 0:00", "2012-10-08 0:00", off24);
         run("Time intervals 24/7 off", "00:00-24:00; Mo 15:00-16:00 off", "2012-10-01 0:00", "2012-10-08 0:00", off24);
     }
 
@@ -149,7 +146,7 @@ public class ReferenceTest {
         run("overnight", "22:00-02:00", "2012-10-01 0:00", "2012-10-08 0:00", ov);
         var we = of("2012-10-03 22:00", "2012-10-04 02:00");
         run("overnight weekday", "We 22:00-02:00", "2012-10-01 0:00", "2012-10-08 0:00", we);
-        // NOTE: the no-space form "We22:00-02:00" is not parsed by this JVM parser, so it is excluded here.
+        run("overnight weekday", "We22:00-02:00", "2012-10-01 0:00", "2012-10-08 0:00", we);
     }
 
     @Test
@@ -180,9 +177,9 @@ public class ReferenceTest {
         run("Full range", "Sa-Fr 00:00-24:00", "2025-10-01 0:00", "2025-10-08 0:00", fr);
         run("Full range", "Su-Sa 00:00-24:00", "2025-10-01 0:00", "2025-10-08 0:00", fr);
         run("Full range", "24/7", "2025-10-01 0:00", "2025-10-08 0:00", fr);
-        // NOTE: "24/7" only works as a standalone expression here; "24/7; 24/7" is not parsed by this JVM parser, so it is excluded.
-        // NOTE: bare "open" is not implemented by this JVM parser (returns empty), so it is excluded here.
-        // NOTE: "12:00-13:00; 24/7" uses a mid-expression "24/7" token, which this JVM parser does not implement, so it is excluded here too.
+        run("Full range", "24/7; 24/7", "2025-10-01 0:00", "2025-10-08 0:00", fr);
+        run("Full range", "open", "2025-10-01 0:00", "2025-10-08 0:00", fr);
+        run("Full range", "12:00-13:00; 24/7", "2025-10-01 0:00", "2025-10-08 0:00", fr);
         run("Full range", "00:00-24:00,12:00-13:00", "2025-10-01 0:00", "2025-10-08 0:00", fr);
         run("Full range", "Mo-Fr,Sa,Su", "2025-10-01 0:00", "2025-10-08 0:00", fr);
         run("Full range", "Mo 00:00-24:00; Tu 00:00-24:00; We 00:00-24:00; Th 00:00-24:00; Fr 00:00-24:00; Sa 00:00-24:00; Su 00:00-24:00", "2025-10-01 0:00", "2025-10-08 0:00", fr);
