@@ -184,14 +184,21 @@ public class OpenHoursTest {
         assertNull(oh.getTimeToOpenForDuration(from, slightlyOver120));
         assertNull(oh.when(from, slightlyOver120));
 
-        // Same sub-second threshold for 24/7 (whose single window spans a full week).
+        // 24/7 has no closing transition, so even durations over a week fit.
         var always = OpenHours.parse("24/7");
-        assertEquals(Duration.ZERO,
-                always.getTimeToOpenForDuration(from, Duration.ofSeconds(7L * 24 * 3600)));
-        assertNull(always.getTimeToOpenForDuration(from,
-                Duration.ofSeconds(7L * 24 * 3600, 1)));
-        assertEquals(from, always.when(from, Duration.ofSeconds(7L * 24 * 3600)));
-        assertNull(always.when(from, Duration.ofSeconds(7L * 24 * 3600, 1)));
+        for (var duration : new Duration[] {
+                Duration.ofSeconds(7L * 24 * 3600),
+                Duration.ofSeconds(7L * 24 * 3600, 1),
+                Duration.ofDays(8)}) {
+            assertEquals(Duration.ZERO, always.getTimeToOpenForDuration(from, duration));
+            assertEquals(from, always.when(from, duration));
+        }
+        assertEquals(Duration.ZERO, OpenHours.parse("Mo-Su 00:00-24:00")
+                .getTimeToOpenForDuration(from, Duration.ofDays(8)));
+        assertNull(OpenHours.parse("Mo-Fr 09:00-17:00")
+                .getTimeToOpenForDuration(from, Duration.ofDays(8)));
+        assertNull(OpenHours.parse("").getTimeToOpenForDuration(from, Duration.ofDays(8)));
+        assertNull(OpenHours.parse("24/7 closed").getTimeToOpenForDuration(from, Duration.ofDays(8)));
     }
 
     @Test

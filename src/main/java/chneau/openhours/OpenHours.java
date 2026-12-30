@@ -606,10 +606,7 @@ public final class OpenHours implements Whenable {
             return reqSeconds < 0 ? Duration.ZERO : null;
         }
         if (reqSeconds == 0 && reqNano == 0) return Duration.ZERO;
-        if (m == ALWAYS_OPEN_SECONDS) {
-            return reqSeconds > ALWAYS_OPEN_SECONDS
-                    || (reqSeconds == ALWAYS_OPEN_SECONDS && reqNano > 0) ? null : Duration.ZERO;
-        }
+        if (m == ALWAYS_OPEN_SECONDS) return Duration.ZERO;
         int min = m < 0 ? compactMinSeconds(m) : m;
         boolean fitsShortest = reqSeconds < min || (reqSeconds == min && reqNano == 0);
         int t = getWeekMinute(from);
@@ -725,10 +722,7 @@ public final class OpenHours implements Whenable {
             return reqSeconds < 0 ? from : null;
         }
         if (reqSeconds == 0 && reqNano == 0) return from;
-        if (m == ALWAYS_OPEN_SECONDS) {
-            return reqSeconds < ALWAYS_OPEN_SECONDS
-                    || (reqSeconds == ALWAYS_OPEN_SECONDS && reqNano == 0) ? from : null;
-        }
+        if (m == ALWAYS_OPEN_SECONDS) return from;
         int min = m < 0 ? compactMinSeconds(m) : m;
         boolean fitsShortest = reqSeconds < min || (reqSeconds == min && reqNano == 0);
         if (fitsShortest) {
